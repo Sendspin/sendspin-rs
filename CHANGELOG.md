@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/Sendspin/sendspin-rs/compare/v0.4.0...v0.5.0) - 2026-11-30
+
+### Added
+
+- [**breaking**] RC1 Noise transport, server/activate, and client/state coverage ([#121](https://github.com/Sendspin/sendspin-rs/pull/121))
+
+### Other
+
+- upgrade sendspin-rs dependency ([#122](https://github.com/Sendspin/sendspin-rs/pull/122))
+
 ### Added
 
 - Initial `client/state` includes artwork channel settings derived from `artwork@v1_support` while the artwork role is active. Enabled channels require JPEG or PNG; artwork configurations require 1-4 channels.
