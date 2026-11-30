@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking API:** `ServerHello` carries only `name` and `languages`. `ProtocolClient` and `Connection` expose the server's `server_id` and its first `activation`, and later activations arrive as `Message::ServerActivate` with `active_roles` filled in.
 - **Breaking API:** `Connection::controller` is always present, and its commands fail while `controller@v1` is not active.
 - **Breaking API:** `should_switch` compares activations instead of connection reasons: a server with the `playback` activity wins, an idle server loses to a playing one, and between idle servers the last-played one wins. `ConnectionReason` is removed.
+- **Breaking API:** `format`, `width` and `height` on `StreamArtworkChannelConfig` are optional, since `stream/start` leaves them out for disabled (`none`) channels.
 - With the player role active, the first `client/state` waits until the clock is synchronized.
 - When the server removes a role, the client ends that role's stream.
 - `ProtocolListener` rejects WebSocket upgrades that carry an `Origin` header.
