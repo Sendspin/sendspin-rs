@@ -13,6 +13,162 @@ use sendspin::protocol::messages::{
 // Handshake Tests
 // =============================================================================
 
+fn rc1_roundtrip(value: serde_json::Value) -> serde_json::Value {
+    let result = serde_json::from_value::<Message>(value.clone());
+    assert!(
+        result.is_ok(),
+        "RC1 message must deserialize: {value}: {result:?}"
+    );
+    serde_json::to_value(result.unwrap()).unwrap()
+}
+
+#[test]
+fn rc1_player_hello_omits_supported_commands() {
+    let support = PlayerV1Support {
+        supported_formats: vec![AudioFormatSpec {
+            codec: "pcm".into(),
+            channels: 2,
+            sample_rate: 48_000,
+            bit_depth: 16,
+        }],
+        buffer_capacity: 1024,
+        supported_commands: vec!["volume".into(), "mute".into()],
+    };
+    let value = serde_json::to_value(support).unwrap();
+    assert!(value.get("supported_commands").is_none());
+}
+
+#[test]
+fn rc1_client_state_preserves_availability() {
+    for available in [true, false] {
+        let value = serde_json::json!({
+            "type": "client/state",
+            "payload": {"available": available}
+        });
+        assert_eq!(rc1_roundtrip(value.clone()), value);
+    }
+}
+
+#[test]
+fn rc1_client_state_requires_availability() {
+    assert!(serde_json::from_value::<Message>(serde_json::json!({
+        "type": "client/state",
+        "payload": {}
+    }))
+    .is_err());
+}
+
+#[test]
+fn rc1_player_state_preserves_complete_snapshot() {
+    let value = serde_json::json!({
+        "type": "client/state",
+        "payload": {
+            "available": true,
+            "player": {
+                "volume": 37,
+                "muted": true,
+                "output_delay_ms": 123,
+                "required_lead_time_ms": 250,
+                "min_buffer_ms": 500,
+                "supported_commands": ["volume", "mute", "set_output_delay"],
+                "format": {
+                    "codec": "pcm",
+                    "channels": 2,
+                    "sample_rate": 48000,
+                    "bit_depth": 16
+                }
+            }
+        }
+    });
+    assert_eq!(rc1_roundtrip(value.clone()), value);
+}
+
+#[test]
+fn rc1_player_state_preserves_output_delay() {
+    let value = rc1_roundtrip(serde_json::json!({
+        "type": "client/state",
+        "payload": {
+            "available": true,
+            "player": {
+                "output_delay_ms": 123,
+                "required_lead_time_ms": 250,
+                "min_buffer_ms": 500,
+                "supported_commands": []
+            }
+        }
+    }));
+    assert_eq!(value["payload"]["player"]["output_delay_ms"], 123);
+    assert!(value["payload"]["player"].get("static_delay_ms").is_none());
+}
+
+#[test]
+fn rc1_player_state_preserves_format_preference() {
+    let format = serde_json::json!({
+        "codec": "flac", "channels": 2, "sample_rate": 48000, "bit_depth": 24
+    });
+    let value = rc1_roundtrip(serde_json::json!({
+        "type": "client/state",
+        "payload": {
+            "available": true,
+            "player": {
+                "output_delay_ms": 0,
+                "required_lead_time_ms": 250,
+                "min_buffer_ms": 500,
+                "supported_commands": [],
+                "format": format.clone()
+            }
+        }
+    }));
+    assert_eq!(value["payload"]["player"]["format"], format);
+}
+
+#[test]
+fn rc1_player_state_omits_unset_format_preference() {
+    let value = rc1_roundtrip(serde_json::json!({
+        "type": "client/state",
+        "payload": {
+            "available": true,
+            "player": {
+                "output_delay_ms": 0,
+                "required_lead_time_ms": 250,
+                "min_buffer_ms": 500,
+                "supported_commands": []
+            }
+        }
+    }));
+    assert!(value["payload"]["player"].get("format").is_none());
+}
+
+#[test]
+fn rc1_player_command_preserves_output_delay() {
+    let value = serde_json::json!({
+        "type": "server/command",
+        "payload": {"player": {"command": "set_output_delay", "output_delay_ms": 123}}
+    });
+    assert_eq!(rc1_roundtrip(value.clone()), value);
+}
+
+#[test]
+fn rc1_stream_start_preserves_transmit_timestamp() {
+    let value = serde_json::json!({
+        "type": "stream/start",
+        "payload": {
+            "server_transmitted": 123456789,
+            "player": {"codec": "pcm", "channels": 2, "sample_rate": 48000, "bit_depth": 16}
+        }
+    });
+    assert_eq!(rc1_roundtrip(value.clone()), value);
+}
+
+#[test]
+fn rc1_stream_clear_preserves_transmit_timestamp() {
+    let value = serde_json::json!({
+        "type": "stream/clear",
+        "payload": {"server_transmitted": 123456789, "roles": ["player"]}
+    });
+    assert_eq!(rc1_roundtrip(value.clone()), value);
+}
+
 #[test]
 fn test_client_init_serialization() {
     let init = Message::ClientInit(ClientInit {

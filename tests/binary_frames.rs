@@ -59,6 +59,51 @@ fn test_artwork_channel() {
 // =============================================================================
 
 #[test]
+fn rc1_audio_payload_starts_after_send_ahead() {
+    for send_ahead in [0_u32, 0x0102_0304, u32::MAX] {
+        let mut frame = vec![binary_types::PLAYER_AUDIO];
+        frame.extend_from_slice(&(-123_456_i64).to_be_bytes());
+        frame.extend_from_slice(&send_ahead.to_be_bytes());
+        frame.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let BinaryFrame::Audio(chunk) = BinaryFrame::from_bytes(&frame).unwrap() else {
+            panic!("expected an audio frame");
+        };
+        assert_eq!(chunk.timestamp, -123_456);
+        assert_eq!(
+            &*chunk.data,
+            &[0xDE, 0xAD, 0xBE, 0xEF],
+            "send_ahead {send_ahead} must not be exposed as encoded audio"
+        );
+    }
+}
+
+#[test]
+fn rc1_audio_rejects_every_incomplete_header() {
+    let mut frame = vec![binary_types::PLAYER_AUDIO];
+    frame.extend_from_slice(&123_456_i64.to_be_bytes());
+    frame.extend_from_slice(&0x0102_0304_u32.to_be_bytes());
+
+    for length in 0..13 {
+        assert!(
+            AudioChunk::from_bytes(&frame[..length]).is_err(),
+            "audio header of {length} bytes must be rejected"
+        );
+    }
+}
+
+#[test]
+fn rc1_audio_header_only_has_no_payload() {
+    let mut frame = vec![binary_types::PLAYER_AUDIO];
+    frame.extend_from_slice(&123_456_i64.to_be_bytes());
+    frame.extend_from_slice(&0x0102_0304_u32.to_be_bytes());
+
+    let chunk = AudioChunk::from_bytes(&frame).unwrap();
+    assert_eq!(chunk.timestamp, 123_456);
+    assert!(chunk.data.is_empty());
+}
+
+#[test]
 fn test_audio_chunk_parsing() {
     // Type 4, timestamp 1000000 (big-endian), some audio data
     let frame: Vec<u8> = vec![
