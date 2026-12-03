@@ -360,6 +360,7 @@ fn text_message(msg: &Message) -> WsMessage {
 /// A server→client `stream/start` that starts a player stream.
 fn player_stream_start() -> WsMessage {
     text_message(&Message::StreamStart(StreamStart {
+        server_transmitted: 1_000,
         player: Some(StreamPlayerConfig {
             codec: "pcm".to_string(),
             sample_rate: 48_000,
@@ -375,6 +376,7 @@ fn player_stream_start() -> WsMessage {
 /// A server→client `stream/start` that starts an artwork stream.
 fn artwork_stream_start() -> WsMessage {
     text_message(&Message::StreamStart(StreamStart {
+        server_transmitted: 1_000,
         player: None,
         artwork: Some(StreamArtworkConfig {
             channels: vec![StreamArtworkChannelConfig {
@@ -391,6 +393,7 @@ fn artwork_stream_start() -> WsMessage {
 /// A server→client `stream/start` that starts a visualizer stream.
 fn visualizer_stream_start() -> WsMessage {
     text_message(&Message::StreamStart(StreamStart {
+        server_transmitted: 1_000,
         player: None,
         artwork: None,
         visualizer: Some(sendspin::protocol::messages::StreamVisualizerConfig {
@@ -452,10 +455,11 @@ async fn test_connect_sends_initial_state() {
         .initial_player_state(PlayerState {
             volume: Some(75),
             muted: Some(false),
-            static_delay_ms: Some(100),
+            output_delay_ms: Some(100),
             required_lead_time_ms: Some(500),
             min_buffer_ms: Some(500),
             supported_commands: None,
+            format: None,
         })
         .build();
 
@@ -478,7 +482,7 @@ async fn test_connect_sends_initial_state() {
             let player = cs.player.expect("expected player state");
             assert_eq!(player.volume, Some(75));
             assert_eq!(player.muted, Some(false));
-            assert_eq!(player.static_delay_ms, Some(100));
+            assert_eq!(player.output_delay_ms, Some(100));
         }
         other => panic!("expected ClientState, got {:?}", other),
     }
@@ -591,10 +595,11 @@ async fn test_connect_initial_external_source_preserves_player_state() {
         .initial_player_state(PlayerState {
             volume: Some(23),
             muted: Some(true),
-            static_delay_ms: Some(250),
+            output_delay_ms: Some(250),
             required_lead_time_ms: Some(500),
             min_buffer_ms: Some(500),
             supported_commands: None,
+            format: None,
         })
         .build();
 
@@ -612,7 +617,7 @@ async fn test_connect_initial_external_source_preserves_player_state() {
             let player = cs.player.expect("expected player state");
             assert_eq!(player.volume, Some(23));
             assert_eq!(player.muted, Some(true));
-            assert_eq!(player.static_delay_ms, Some(250));
+            assert_eq!(player.output_delay_ms, Some(250));
         }
         other => panic!("expected ClientState, got {:?}", other),
     }
@@ -1182,7 +1187,7 @@ async fn test_exit_external_source_sends_full_player_state() {
         .exit_external_source(Some(PlayerState {
             volume: None,
             muted: None,
-            static_delay_ms: Some(3),
+            output_delay_ms: Some(3),
             ..Default::default()
         }))
         .await
@@ -1193,7 +1198,7 @@ async fn test_exit_external_source_sends_full_player_state() {
     let player = state.player.expect("player state should be present");
     assert_eq!(player.volume, None);
     assert_eq!(player.muted, None);
-    assert_eq!(player.static_delay_ms, Some(3));
+    assert_eq!(player.output_delay_ms, Some(3));
 }
 
 // Macro to generate tests for simple controller commands (no parameters).
@@ -1580,6 +1585,7 @@ async fn test_public_websocket_clear_commands_and_fallback() {
 
     server_tx
         .send(text_message(&Message::StreamClear(StreamClear {
+            server_transmitted: 1_000,
             roles: Some(vec!["player".to_string()]),
         })))
         .unwrap();
@@ -1591,7 +1597,7 @@ async fn test_public_websocket_clear_commands_and_fallback() {
                 command: PlayerCommandType::Volume,
                 volume: Some(73),
                 mute: None,
-                static_delay_ms: None,
+                output_delay_ms: None,
             }),
         })))
         .unwrap();
@@ -1604,7 +1610,7 @@ async fn test_public_websocket_clear_commands_and_fallback() {
             command: PlayerCommandType::Volume,
             volume: None,
             mute: None,
-            static_delay_ms: None,
+            output_delay_ms: None,
         }),
     });
     server_tx.send(text_message(&invalid)).unwrap();
@@ -2011,10 +2017,11 @@ async fn test_player_state_follows_player_activation() {
         .initial_player_state(PlayerState {
             volume: Some(40),
             muted: Some(false),
-            static_delay_ms: Some(0),
+            output_delay_ms: Some(0),
             required_lead_time_ms: Some(500),
             min_buffer_ms: Some(500),
             supported_commands: None,
+            format: None,
         })
         .build()
         .connect(&url)

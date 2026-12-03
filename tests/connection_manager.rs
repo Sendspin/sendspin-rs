@@ -171,6 +171,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .send(WsMessage::Text(
             serde_json::to_string(&Message::StreamStart(
                 sendspin::protocol::messages::StreamStart {
+                    server_transmitted: 1_000,
                     player: Some(sendspin::protocol::messages::StreamPlayerConfig {
                         codec: "pcm".into(),
                         sample_rate: 48_000,
@@ -253,6 +254,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .send(WsMessage::Text(
             serde_json::to_string(&Message::StreamStart(
                 sendspin::protocol::messages::StreamStart {
+                    server_transmitted: 1_000,
                     player: Some(sendspin::protocol::messages::StreamPlayerConfig {
                         codec: "pcm".into(),
                         sample_rate: 48_000,

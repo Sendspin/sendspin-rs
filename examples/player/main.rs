@@ -154,10 +154,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .initial_player_state(PlayerState {
             volume: Some(100),
             muted: Some(false),
-            static_delay_ms: Some(0),
+            output_delay_ms: Some(0),
             required_lead_time_ms: Some(500),
             min_buffer_ms: Some(500),
-            supported_commands: Some(vec![PlayerStateCommand::SetStaticDelay]),
+            supported_commands: Some(vec![PlayerStateCommand::SetOutputDelay]),
+            format: None,
         })
         .build()
         .connect(&server)

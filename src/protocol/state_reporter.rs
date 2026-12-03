@@ -34,8 +34,8 @@ fn apply_controls(base: &mut PlayerState, controls: &AppliedControls) {
     if base.muted.is_some() {
         base.muted = Some(controls.muted);
     }
-    if base.static_delay_ms.is_some() {
-        base.static_delay_ms = Some(controls.static_delay_ms);
+    if base.output_delay_ms.is_some() {
+        base.output_delay_ms = Some(controls.static_delay_ms);
     }
 }
 
@@ -46,8 +46,8 @@ fn merge(base: &mut PlayerState, patch: PlayerState) {
     if patch.muted.is_some() {
         base.muted = patch.muted;
     }
-    if patch.static_delay_ms.is_some() {
-        base.static_delay_ms = patch.static_delay_ms;
+    if patch.output_delay_ms.is_some() {
+        base.output_delay_ms = patch.output_delay_ms;
     }
     if patch.required_lead_time_ms.is_some() {
         base.required_lead_time_ms = patch.required_lead_time_ms;
@@ -57,6 +57,9 @@ fn merge(base: &mut PlayerState, patch: PlayerState) {
     }
     if patch.supported_commands.is_some() {
         base.supported_commands = patch.supported_commands;
+    }
+    if patch.format.is_some() {
+        base.format = patch.format;
     }
 }
 
@@ -116,7 +119,7 @@ pub(crate) async fn run(mut config: Config) {
         |initial| AppliedControls {
             volume: initial.volume.unwrap_or(100),
             muted: initial.muted.unwrap_or(false),
-            static_delay_ms: initial.static_delay_ms.unwrap_or(0),
+            static_delay_ms: initial.output_delay_ms.unwrap_or(0),
         },
     );
     let current = config.controls.borrow().clone();
@@ -240,6 +243,38 @@ mod tests {
     use super::*;
     use tokio::time::{timeout, Duration};
 
+    #[test]
+    fn partial_updates_and_controls_preserve_format_preference() {
+        let format = crate::protocol::messages::AudioFormatSpec {
+            codec: "flac".into(),
+            channels: 2,
+            sample_rate: 48_000,
+            bit_depth: 24,
+        };
+        let mut player = initial(50).player.unwrap();
+        merge(
+            &mut player,
+            PlayerState {
+                format: Some(format.clone()),
+                ..Default::default()
+            },
+        );
+        merge(
+            &mut player,
+            PlayerState {
+                required_lead_time_ms: Some(75),
+                ..Default::default()
+            },
+        );
+        apply_controls(&mut player, &controls(25));
+        assert_eq!(player.volume, Some(25));
+        assert_eq!(player.required_lead_time_ms, Some(75));
+        assert_eq!(
+            serde_json::to_value(player.format).unwrap(),
+            serde_json::to_value(format).unwrap()
+        );
+    }
+
     fn controls(volume: u8) -> AppliedControls {
         AppliedControls {
             volume,
@@ -255,10 +290,11 @@ mod tests {
             player: Some(PlayerState {
                 volume: Some(volume),
                 muted: Some(false),
-                static_delay_ms: Some(0),
+                output_delay_ms: Some(0),
                 required_lead_time_ms: None,
                 min_buffer_ms: None,
                 supported_commands: None,
+                format: None,
             }),
         }
     }
@@ -548,10 +584,11 @@ mod tests {
                 player: Some(PlayerState {
                     volume: Some(50),
                     muted: Some(false),
-                    static_delay_ms: Some(0),
+                    output_delay_ms: Some(0),
                     required_lead_time_ms: None,
                     min_buffer_ms: Some(40),
                     supported_commands: None,
+                    format: None,
                 }),
             },
             output,

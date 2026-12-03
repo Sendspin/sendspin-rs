@@ -699,7 +699,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
     ///     PlayerState {
     ///         volume: Some(controls.volume),
     ///         muted: Some(controls.muted),
-    ///         static_delay_ms: Some(controls.static_delay_ms),
+    ///         output_delay_ms: Some(controls.static_delay_ms),
     ///         ..initial_state
     ///     }
     /// }

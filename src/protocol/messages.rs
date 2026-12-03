@@ -561,9 +561,9 @@ pub struct PlayerState {
     /// Whether audio is muted
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
-    /// Static delay in milliseconds (0-5000) to compensate for external speaker/amplifier latency
+    /// Output delay in milliseconds (0-5000) to compensate for external speaker/amplifier latency
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub static_delay_ms: Option<u16>,
+    pub output_delay_ms: Option<u16>,
     /// Minimum startup lead time in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub required_lead_time_ms: Option<u32>,
@@ -573,14 +573,21 @@ pub struct PlayerState {
     /// Supported player state commands
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub supported_commands: Option<Vec<PlayerStateCommand>>,
+    #[doc = "Preferred audio format, selected from the advertised supported formats."]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<AudioFormatSpec>,
 }
 
 /// Commands that can appear in PlayerState.supported_commands
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerStateCommand {
-    /// Client supports set_static_delay command
-    SetStaticDelay,
+    #[doc = "Client supports the volume command."]
+    Volume,
+    #[doc = "Client supports the mute command."]
+    Mute,
+    /// Client supports set_output_delay command
+    SetOutputDelay,
 }
 
 /// Client operational state (top-level in client/state).
@@ -767,9 +774,9 @@ pub struct PlayerCommand {
     /// Optional mute state
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mute: Option<bool>,
-    /// Optional static delay in milliseconds (0-5000)
+    /// Optional output delay in milliseconds (0-5000)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub static_delay_ms: Option<u16>,
+    pub output_delay_ms: Option<u16>,
 }
 
 /// Player command type
@@ -780,8 +787,8 @@ pub enum PlayerCommandType {
     Volume,
     /// Set mute state
     Mute,
-    /// Set static delay
-    SetStaticDelay,
+    /// Set output delay
+    SetOutputDelay,
     /// Unknown command (forward compatibility)
     #[serde(other)]
     Unknown,
@@ -859,6 +866,8 @@ pub enum ControllerCommandType {
 /// Stream start message
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamStart {
+    #[doc = "Server transmission time in microseconds."]
+    pub server_transmitted: i64,
     /// Player stream configuration (optional - only if player role active)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub player: Option<StreamPlayerConfig>,
@@ -942,6 +951,8 @@ pub struct StreamEnd {
 /// Stream clear message (clear buffers)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamClear {
+    #[doc = "Server transmission time in microseconds."]
+    pub server_transmitted: i64,
     /// Roles for which buffers should be cleared (optional, all if not specified)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<String>>,

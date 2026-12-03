@@ -213,16 +213,16 @@ impl ReceiveSinks {
                 let valid = match player.command {
                     PlayerCommandType::Volume if player.volume.is_some() => true,
                     PlayerCommandType::Mute if player.mute.is_some() => true,
-                    PlayerCommandType::SetStaticDelay if player.static_delay_ms.is_some() => true,
+                    PlayerCommandType::SetOutputDelay if player.output_delay_ms.is_some() => true,
                     _ => false,
                 };
                 if valid {
                     match player.command {
                         PlayerCommandType::Volume => self.player.set_volume(player.volume.unwrap()),
                         PlayerCommandType::Mute => self.player.set_mute(player.mute.unwrap()),
-                        PlayerCommandType::SetStaticDelay => self
+                        PlayerCommandType::SetOutputDelay => self
                             .player
-                            .set_static_delay(player.static_delay_ms.unwrap()),
+                            .set_static_delay(player.output_delay_ms.unwrap()),
                         _ => unreachable!(),
                     }
                 } else {
@@ -381,12 +381,14 @@ mod tests {
         let (mut sinks, receiver, _, _, _) = ReceiveSinks::channel(controls());
         let mut session = receiver.attach(FakePlayer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: Some(session_player_config("pcm")),
             artwork: None,
             visualizer: None,
         }));
         sinks.dispatch_binary(BinaryFrame::Audio(audio(1, &[1, 2, 3])));
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: Some(session_player_config("opus")),
             artwork: None,
             visualizer: None,
@@ -408,6 +410,7 @@ mod tests {
         let mut session = receiver.attach(FakePlayer);
         sinks.dispatch_binary(BinaryFrame::Audio(audio(1, &[9])));
         sinks.dispatch_message(Message::StreamClear(StreamClear {
+            server_transmitted: 1_000,
             roles: Some(vec!["player".into()]),
         }));
         let mut controls_rx = session.controls();
@@ -416,7 +419,7 @@ mod tests {
                 command: PlayerCommandType::Volume,
                 volume: Some(80),
                 mute: Some(true),
-                static_delay_ms: Some(99),
+                output_delay_ms: Some(99),
             }),
         }));
         assert!(messages.try_recv().is_err());
@@ -441,6 +444,7 @@ mod tests {
             codec_header: None,
         };
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: Some(session_player_config("pcm")),
             artwork: None,
             visualizer: None,
@@ -480,6 +484,7 @@ mod tests {
         let mut artwork_session = artwork_receiver.attach(FakeArtwork);
         let mut visualizer_session = visualizer_receiver.attach(FakeVisualizer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: None,
             artwork: Some(artwork_config()),
             visualizer: Some(visualizer_config()),
@@ -513,6 +518,7 @@ mod tests {
         let mut artwork = artwork_receiver.attach(FailingArtwork);
         let mut visualizer = visualizer_receiver.attach(FakeVisualizer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: Some(session_player_config("pcm")),
             artwork: Some(artwork_config()),
             visualizer: Some(visualizer_config()),
@@ -588,6 +594,7 @@ mod tests {
         let mut artwork = artwork_receiver.attach(FakeArtwork);
         let mut visualizer = visualizer_receiver.attach(FailingVisualizer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: Some(session_player_config("pcm")),
             artwork: Some(artwork_config()),
             visualizer: Some(visualizer_config()),
@@ -676,6 +683,7 @@ mod tests {
             sinks.dispatch_binary(BinaryFrame::Audio(audio(timestamp, &[timestamp as u8])));
         }
         sinks.dispatch_message(Message::StreamClear(StreamClear {
+            server_transmitted: 1_000,
             roles: Some(vec!["player".into()]),
         }));
         sinks.dispatch_message(Message::ServerCommand(ServerCommand {
@@ -683,7 +691,7 @@ mod tests {
                 command: PlayerCommandType::Volume,
                 volume: Some(77),
                 mute: None,
-                static_delay_ms: None,
+                output_delay_ms: None,
             }),
         }));
         controls_rx.changed().await.unwrap();
@@ -713,6 +721,7 @@ mod tests {
         let mut player = player_receiver.attach(FakePlayer);
         let mut visualizer = visualizer_receiver.attach(FakeVisualizer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: Some(session_player_config("pcm")),
             artwork: Some(artwork_config()),
             visualizer: Some(visualizer_config()),
@@ -755,6 +764,7 @@ mod tests {
         let mut artwork_session = artwork_receiver.attach(FakeArtwork);
         let mut visualizer_session = visualizer_receiver.attach(FakeVisualizer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
             player: Some(session_player_config("pcm")),
             artwork: Some(artwork_config()),
             visualizer: Some(visualizer_config()),

@@ -312,6 +312,7 @@ async fn fixture_with(
 
 fn player_start(codec: &str) -> Message {
     Message::StreamStart(StreamStart {
+        server_transmitted: 1_000,
         player: Some(StreamPlayerConfig {
             codec: codec.into(),
             sample_rate: 48_000,
@@ -533,6 +534,7 @@ async fn artwork_stream_update_with_disabled_channel_replaces_configuration() {
             serde_json::json!({
                 "type": "stream/start",
                 "payload": {
+                    "server_transmitted": 1000,
                     "artwork": {
                         "channels": [
                             { "source": "album", "format": "jpeg", "width": 800, "height": 800 },
@@ -558,6 +560,7 @@ async fn artwork_stream_update_with_disabled_channel_replaces_configuration() {
             serde_json::json!({
                 "type": "stream/start",
                 "payload": {
+                    "server_transmitted": 1000,
                     "artwork": {
                         "channels": [
                             { "source": "album", "format": "jpeg", "width": 800, "height": 800 },
@@ -619,6 +622,7 @@ async fn artwork_and_visualizer_roles_stay_independent_without_player_stream() {
     let mut artwork = split.artwork.attach(Events::default());
     let mut visualizer = split.visualizer.attach(Events::default());
     let start = Message::StreamStart(StreamStart {
+        server_transmitted: 1_000,
         player: None,
         artwork: Some(StreamArtworkConfig {
             channels: vec![StreamArtworkChannelConfig {
@@ -720,9 +724,12 @@ async fn urgent_clear_volume_end_and_malformed_input_preserve_new_media() {
         .unwrap();
     f.server_tx
         .send(
-            serde_json::to_string(&Message::StreamClear(StreamClear { roles: None }))
-                .unwrap()
-                .into(),
+            serde_json::to_string(&Message::StreamClear(StreamClear {
+                server_transmitted: 1_000,
+                roles: None,
+            }))
+            .unwrap()
+            .into(),
         )
         .unwrap();
     f.server_tx
@@ -732,7 +739,7 @@ async fn urgent_clear_volume_end_and_malformed_input_preserve_new_media() {
                     command: PlayerCommandType::Volume,
                     volume: Some(42),
                     mute: None,
-                    static_delay_ms: None,
+                    output_delay_ms: None,
                 }),
             }))
             .unwrap()
@@ -862,9 +869,12 @@ async fn preparation_worker_blocked_before_decode_does_not_block_urgent_controls
 
     f.server_tx
         .send(
-            serde_json::to_string(&Message::StreamClear(StreamClear { roles: None }))
-                .unwrap()
-                .into(),
+            serde_json::to_string(&Message::StreamClear(StreamClear {
+                server_transmitted: 1_000,
+                roles: None,
+            }))
+            .unwrap()
+            .into(),
         )
         .unwrap();
     f.server_tx
@@ -874,7 +884,7 @@ async fn preparation_worker_blocked_before_decode_does_not_block_urgent_controls
                     command: PlayerCommandType::Volume,
                     volume: Some(42),
                     mute: None,
-                    static_delay_ms: None,
+                    output_delay_ms: None,
                 }),
             }))
             .unwrap()
@@ -1073,10 +1083,11 @@ async fn reporter_waits_for_applied_output_and_preserves_initial_fields() {
     let initial = PlayerState {
         volume: Some(80),
         muted: Some(false),
-        static_delay_ms: Some(7),
+        output_delay_ms: Some(7),
         required_lead_time_ms: Some(120),
         min_buffer_ms: Some(240),
-        supported_commands: Some(vec![PlayerStateCommand::SetStaticDelay]),
+        supported_commands: Some(vec![PlayerStateCommand::SetOutputDelay]),
+        format: None,
     };
     let mut f = fixture_with(Some(initial), true).await;
     let split = f.client.split();
@@ -1107,7 +1118,7 @@ async fn reporter_waits_for_applied_output_and_preserves_initial_fields() {
                     command: PlayerCommandType::Volume,
                     volume: Some(41),
                     mute: None,
-                    static_delay_ms: None,
+                    output_delay_ms: None,
                 }),
             }))
             .unwrap()
@@ -1122,7 +1133,7 @@ async fn reporter_waits_for_applied_output_and_preserves_initial_fields() {
     assert_eq!(player.min_buffer_ms, Some(240));
     assert_eq!(
         player.supported_commands,
-        Some(vec![PlayerStateCommand::SetStaticDelay])
+        Some(vec![PlayerStateCommand::SetOutputDelay])
     );
 }
 
@@ -1132,7 +1143,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
         Some(PlayerState {
             volume: None,
             muted: None,
-            static_delay_ms: Some(3),
+            output_delay_ms: Some(3),
             ..Default::default()
         }),
         true,
@@ -1144,10 +1155,10 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
         .send(
             serde_json::to_string(&Message::ServerCommand(ServerCommand {
                 player: Some(PlayerCommand {
-                    command: PlayerCommandType::SetStaticDelay,
+                    command: PlayerCommandType::SetOutputDelay,
                     volume: None,
                     mute: None,
-                    static_delay_ms: Some(19),
+                    output_delay_ms: Some(19),
                 }),
             }))
             .unwrap()
@@ -1155,7 +1166,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
         )
         .unwrap();
     let player = next_state(&mut f.observed).await.player.unwrap();
-    assert_eq!(player.static_delay_ms, Some(19));
+    assert_eq!(player.output_delay_ms, Some(19));
     assert_eq!(player.volume, None);
     assert_eq!(player.muted, None);
     session
@@ -1165,7 +1176,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
         })
         .unwrap();
     let player = next_state(&mut f.observed).await.player.unwrap();
-    assert_eq!(player.static_delay_ms, Some(22));
+    assert_eq!(player.output_delay_ms, Some(22));
     assert!(
         f.observed.try_recv().is_err(),
         "equal local controls are deduplicated"
@@ -1178,7 +1189,7 @@ async fn external_source_suppresses_auto_reports_and_exit_merges_partial_state()
         Some(PlayerState {
             volume: Some(50),
             muted: Some(false),
-            static_delay_ms: Some(4),
+            output_delay_ms: Some(4),
             required_lead_time_ms: Some(9),
             min_buffer_ms: Some(18),
             ..Default::default()
@@ -1226,7 +1237,7 @@ async fn manual_partial_player_state_persists_into_next_automatic_report() {
         Some(PlayerState {
             volume: Some(60),
             muted: Some(false),
-            static_delay_ms: Some(1),
+            output_delay_ms: Some(1),
             ..Default::default()
         }),
         true,
@@ -1297,7 +1308,7 @@ async fn raw_client_state_partial_patch_retains_full_state_for_next_auto_report(
         Some(PlayerState {
             volume: Some(60),
             muted: Some(false),
-            static_delay_ms: Some(1),
+            output_delay_ms: Some(1),
             required_lead_time_ms: Some(77),
             ..Default::default()
         }),
@@ -1340,7 +1351,7 @@ async fn raw_external_source_state_suppresses_pending_control_report() {
         Some(PlayerState {
             volume: Some(50),
             muted: Some(false),
-            static_delay_ms: Some(4),
+            output_delay_ms: Some(4),
             ..Default::default()
         }),
         true,

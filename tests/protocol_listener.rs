@@ -146,6 +146,7 @@ async fn test_listen_role_session_delivers_player_events() {
     let output = ListenerOutput::default();
     let mut session = split.player.attach(output.clone());
     let start = Message::StreamStart(StreamStart {
+        server_transmitted: 1_000,
         player: Some(StreamPlayerConfig {
             codec: "pcm".into(),
             sample_rate: 48_000,
@@ -216,10 +217,11 @@ async fn test_listen_accepts_and_drives_handshake() {
         .initial_player_state(PlayerState {
             volume: Some(60),
             muted: Some(false),
-            static_delay_ms: Some(10),
+            output_delay_ms: Some(10),
             required_lead_time_ms: Some(500),
             min_buffer_ms: Some(500),
             supported_commands: None,
+            format: None,
         })
         .build();
 
@@ -255,7 +257,7 @@ async fn test_listen_accepts_and_drives_handshake() {
             assert_eq!(cs.state, Some(ClientSyncState::Synchronized));
             let player = cs.player.expect("expected initial player state");
             assert_eq!(player.volume, Some(60));
-            assert_eq!(player.static_delay_ms, Some(10));
+            assert_eq!(player.output_delay_ms, Some(10));
         }
         other => panic!("expected ClientState as first post-hello frame, got {other:?}"),
     }

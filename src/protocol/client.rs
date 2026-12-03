@@ -1212,7 +1212,7 @@ impl ProtocolClient {
             static_delay_ms: initial_state
                 .player
                 .as_ref()
-                .and_then(|p| p.static_delay_ms)
+                .and_then(|p| p.output_delay_ms)
                 .unwrap_or(0),
         };
         let (sinks, player, artwork, visualizer, message_rx) =
@@ -1714,6 +1714,7 @@ mod tests {
         audio.extend_from_slice(&[0, 0x10, 0, 0xf0]);
         let mut frames = encryptor
             .seal_json(&Message::StreamStart(StreamStart {
+                server_transmitted: 1_000,
                 player: Some(crate::protocol::messages::StreamPlayerConfig {
                     codec: "pcm".into(),
                     sample_rate: 48_000,
