@@ -2,7 +2,7 @@ use sendspin::error::Error;
 use sendspin::protocol::client_builder::ProtocolClientBuilder;
 use sendspin::protocol::messages::{
     ArtworkChannel, ArtworkSource, ArtworkV1Support, AudioFormatSpec, ImageFormat, PlayerState,
-    PlayerV1Support, VisualizerDataType, VisualizerV1Support,
+    PlayerStateCommand, PlayerV1Support, VisualizerDataType, VisualizerV1Support,
 };
 use sendspin::MemoryStore;
 use std::sync::Arc;
@@ -165,6 +165,140 @@ async fn test_advertised_player_commands_require_initial_values() {
         ..PlayerState::default()
     };
     assert!(builder(both).listen("127.0.0.1:0").await.is_ok());
+}
+
+#[tokio::test]
+async fn test_state_advertised_commands_require_initial_values() {
+    let builder = |state: PlayerState| {
+        ProtocolClientBuilder::builder()
+            .persistence(Arc::new(MemoryStore::new()))
+            .name("Test Client".to_string())
+            .player_v1_support(PlayerV1Support {
+                supported_formats: vec![],
+                buffer_capacity: 1024,
+                supported_commands: vec![],
+            })
+            .initial_player_state(state)
+            .build()
+    };
+    let missing_volume = PlayerState {
+        muted: Some(false),
+        supported_commands: Some(vec![PlayerStateCommand::Volume, PlayerStateCommand::Mute]),
+        ..PlayerState::default()
+    };
+    let missing_mute = PlayerState {
+        volume: Some(30),
+        supported_commands: Some(vec![PlayerStateCommand::Volume, PlayerStateCommand::Mute]),
+        ..PlayerState::default()
+    };
+    for state in [missing_volume, missing_mute] {
+        assert!(matches!(
+            builder(state).listen("127.0.0.1:0").await,
+            Err(Error::Protocol(_))
+        ));
+    }
+    let complete = PlayerState {
+        volume: Some(30),
+        muted: Some(false),
+        supported_commands: Some(vec![
+            PlayerStateCommand::Volume,
+            PlayerStateCommand::Mute,
+            PlayerStateCommand::SetOutputDelay,
+        ]),
+        ..PlayerState::default()
+    };
+    assert!(builder(complete).listen("127.0.0.1:0").await.is_ok());
+}
+
+#[tokio::test]
+async fn test_read_only_volume_and_empty_commands_build() {
+    // A player may report volume/muted without offering the matching
+    // commands, and a player that accepts no commands needs neither value.
+    for state in [
+        PlayerState {
+            volume: Some(30),
+            muted: Some(true),
+            supported_commands: Some(vec![]),
+            ..PlayerState::default()
+        },
+        PlayerState {
+            supported_commands: Some(vec![]),
+            ..PlayerState::default()
+        },
+        PlayerState::default(),
+    ] {
+        let builder = ProtocolClientBuilder::builder()
+            .persistence(Arc::new(MemoryStore::new()))
+            .name("Test Client".to_string())
+            .player_v1_support(PlayerV1Support {
+                supported_formats: vec![],
+                buffer_capacity: 1024,
+                supported_commands: vec![],
+            })
+            .initial_player_state(state)
+            .build();
+        assert!(builder.listen("127.0.0.1:0").await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn test_format_preference_must_be_an_advertised_format() {
+    let pcm24 = AudioFormatSpec {
+        codec: "pcm".to_string(),
+        channels: 2,
+        sample_rate: 48000,
+        bit_depth: 24,
+    };
+    let opus = AudioFormatSpec {
+        codec: "opus".to_string(),
+        channels: 2,
+        sample_rate: 48000,
+        bit_depth: 16,
+    };
+    let builder = |format: AudioFormatSpec| {
+        ProtocolClientBuilder::builder()
+            .persistence(Arc::new(MemoryStore::new()))
+            .name("Test Client".to_string())
+            .player_v1_support(PlayerV1Support {
+                supported_formats: vec![pcm24.clone(), opus.clone()],
+                buffer_capacity: 1024,
+                supported_commands: vec![],
+            })
+            .initial_player_state(PlayerState {
+                format: Some(format),
+                ..PlayerState::default()
+            })
+            .build()
+    };
+    assert!(builder(pcm24.clone()).listen("127.0.0.1:0").await.is_ok());
+    // Opus ignores bit_depth in membership, matching the spec and aiosendspin.
+    assert!(builder(AudioFormatSpec {
+        bit_depth: 24,
+        ..opus.clone()
+    })
+    .listen("127.0.0.1:0")
+    .await
+    .is_ok());
+    assert!(matches!(
+        builder(AudioFormatSpec {
+            bit_depth: 16,
+            ..pcm24.clone()
+        })
+        .listen("127.0.0.1:0")
+        .await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        builder(AudioFormatSpec {
+            codec: "flac".to_string(),
+            channels: 2,
+            sample_rate: 48000,
+            bit_depth: 24,
+        })
+        .listen("127.0.0.1:0")
+        .await,
+        Err(Error::Protocol(_))
+    ));
 }
 
 #[tokio::test]

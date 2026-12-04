@@ -5,8 +5,9 @@ use crate::protocol::client::ConnectParams;
 use crate::protocol::listener::ProtocolListener;
 use crate::protocol::messages::{
     ArtworkChannelState, ArtworkClientState, ArtworkSource, ArtworkStateFormat, ArtworkV1Support,
-    ClientHello, ClientState, ClientSyncState, DeviceInfo, ImageFormat, PlayerState,
-    PlayerV1Support, SupportedPairMethods, UnpairedAccess, VisualizerV1Support,
+    AudioFormatSpec, ClientHello, ClientState, ClientSyncState, DeviceInfo, ImageFormat,
+    PlayerState, PlayerStateCommand, PlayerV1Support, SupportedPairMethods, UnpairedAccess,
+    VisualizerV1Support,
 };
 use crate::protocol::noise::Identity;
 use crate::protocol::persistence::PersistenceProvider;
@@ -255,18 +256,44 @@ impl ProtocolClientBuilder {
         }
         if let Some(support) = &self.player_v1_support {
             let player = self.initial_player_state.as_ref();
-            let advertises = |command| support.supported_commands.iter().any(|c| c == command);
-            if advertises("volume") && player.and_then(|p| p.volume).is_none() {
+            // Capabilities advertised anywhere are effective: the legacy hello
+            // list (retained until the RC1 framing switch) and the RC1 state
+            // list both tell servers what they may send, and each advertised
+            // command requires its conditional value in the initial state.
+            let hello_advertises =
+                |command: &str| support.supported_commands.iter().any(|c| c == command);
+            let state_advertises = |command: PlayerStateCommand| {
+                player
+                    .and_then(|p| p.supported_commands.as_ref())
+                    .is_some_and(|commands| commands.contains(&command))
+            };
+            if (hello_advertises("volume") || state_advertises(PlayerStateCommand::Volume))
+                && player.and_then(|p| p.volume).is_none()
+            {
                 return Err(Error::Protocol(
                     "initial_player_state must set volume when the player supports the volume command"
                         .into(),
                 ));
             }
-            if advertises("mute") && player.and_then(|p| p.muted).is_none() {
+            if (hello_advertises("mute") || state_advertises(PlayerStateCommand::Mute))
+                && player.and_then(|p| p.muted).is_none()
+            {
                 return Err(Error::Protocol(
                     "initial_player_state must set muted when the player supports the mute command"
                         .into(),
                 ));
+            }
+            if let Some(format) = player.and_then(|p| p.format.as_ref()) {
+                if !support
+                    .supported_formats
+                    .iter()
+                    .any(|supported| format_matches(supported, format))
+                {
+                    return Err(Error::Protocol(
+                        "initial_player_state format preference must be one of the advertised supported_formats"
+                            .into(),
+                    ));
+                }
             }
         }
         if let Some(support) = &self.artwork_v1_support {
@@ -311,7 +338,7 @@ impl ProtocolClientBuilder {
 
         let initial_state = ClientState {
             state: Some(self.initial_sync_state),
-            player: self.initial_player_state,
+            player: self.initial_player_state.map(clamp_player_state),
             artwork,
         };
 
@@ -323,6 +350,32 @@ impl ProtocolClientBuilder {
             automatic_player_state: self.automatic_player_state,
         })
     }
+}
+
+/// Maximum value the RC1 specification permits for `output_delay_ms`
+/// and `min_buffer_ms`. Clients MUST clamp both to 0-5000 rather than reject
+/// or disconnect.
+const MAX_TIMING_MS: u32 = 5000;
+
+/// Whether two audio formats name the same stream format.
+/// `bit_depth` is ignored for opus.
+fn format_matches(a: &AudioFormatSpec, b: &AudioFormatSpec) -> bool {
+    a.codec == b.codec
+        && a.channels == b.channels
+        && a.sample_rate == b.sample_rate
+        && (a.codec == "opus" || a.bit_depth == b.bit_depth)
+}
+
+/// Clamp the client-reported timing fields of a player state to the
+/// RC1 ranges.
+fn clamp_player_state(mut player: PlayerState) -> PlayerState {
+    if let Some(delay) = player.output_delay_ms {
+        player.output_delay_ms = Some(delay.min(MAX_TIMING_MS as u16));
+    }
+    if let Some(buffer) = player.min_buffer_ms {
+        player.min_buffer_ms = Some(buffer.min(MAX_TIMING_MS));
+    }
+    player
 }
 
 /// Build the initial `client/state` artwork object from the hello support
@@ -469,6 +522,63 @@ mod tests {
             .await
             .expect("four channels with a disabled BMP placeholder must validate");
         drop(listener);
+    }
+
+    fn player_builder(state: PlayerState) -> ProtocolClientBuilder {
+        ProtocolClientBuilder::builder()
+            .persistence(Arc::new(MemoryStore::default()))
+            .name("Player".into())
+            .player_v1_support(PlayerV1Support {
+                supported_formats: vec![AudioFormatSpec {
+                    codec: "pcm".into(),
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bit_depth: 16,
+                }],
+                buffer_capacity: 1024,
+                supported_commands: vec![],
+            })
+            .initial_player_state(state)
+            .build()
+    }
+
+    #[test]
+    fn initial_state_clamps_timing_fields_to_pinned_bounds() {
+        let builder = player_builder(PlayerState {
+            output_delay_ms: Some(9_999),
+            required_lead_time_ms: Some(250),
+            min_buffer_ms: Some(u32::MAX),
+            ..PlayerState::default()
+        });
+        let player = builder
+            .into_params()
+            .unwrap()
+            .initial_state
+            .player
+            .expect("player state");
+        assert_eq!(player.output_delay_ms, Some(5_000));
+        assert_eq!(player.min_buffer_ms, Some(5_000));
+        // required_lead_time_ms has no upper bound in the spec.
+        assert_eq!(player.required_lead_time_ms, Some(250));
+    }
+
+    #[test]
+    fn initial_state_preserves_in_range_timing_fields() {
+        for (delay, buffer) in [(0_u16, 0_u32), (5_000, 5_000), (123, 456)] {
+            let builder = player_builder(PlayerState {
+                output_delay_ms: Some(delay),
+                min_buffer_ms: Some(buffer),
+                ..PlayerState::default()
+            });
+            let player = builder
+                .into_params()
+                .unwrap()
+                .initial_state
+                .player
+                .expect("player state");
+            assert_eq!(player.output_delay_ms, Some(delay));
+            assert_eq!(player.min_buffer_ms, Some(buffer));
+        }
     }
 
     #[test]

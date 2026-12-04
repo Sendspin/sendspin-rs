@@ -1214,7 +1214,8 @@ impl ProtocolClient {
                 .as_ref()
                 .and_then(|p| p.output_delay_ms)
                 .unwrap_or(0),
-        };
+        }
+        .normalized();
         let (sinks, player, artwork, visualizer, message_rx) =
             crate::protocol::routing::ReceiveSinks::channel(initial_controls);
         let controls = player.controls();
