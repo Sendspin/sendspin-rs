@@ -358,7 +358,7 @@ const MAX_TIMING_MS: u32 = 5000;
 
 /// Whether two audio formats name the same stream format.
 /// `bit_depth` is ignored for opus.
-fn format_matches(a: &AudioFormatSpec, b: &AudioFormatSpec) -> bool {
+pub(crate) fn format_matches(a: &AudioFormatSpec, b: &AudioFormatSpec) -> bool {
     a.codec == b.codec
         && a.channels == b.channels
         && a.sample_rate == b.sample_rate

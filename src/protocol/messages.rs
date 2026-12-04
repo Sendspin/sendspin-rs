@@ -308,7 +308,7 @@ pub struct PlayerV1Support {
 }
 
 /// Audio format specification
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AudioFormatSpec {
     /// Codec name (e.g., "pcm", "opus", "flac")
     pub codec: String,
@@ -1052,11 +1052,13 @@ pub struct StreamClear {
 }
 
 /// Stream format request from client
+///
+/// RC1 removed the player leg: player format selection moved to the
+/// `format` preference in `client/state` (see [`crate::protocol::client::WsSender::set_player_format`]).
+/// The artwork and visualizer legs remain transitional pending their own
+/// role migrations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamRequestFormat {
-    /// Requested player format
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub player: Option<PlayerFormatRequest>,
     /// Requested artwork format
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artwork: Option<ArtworkFormatRequest>,
@@ -1094,23 +1096,6 @@ impl VisualizerFormatRequest {
             Ok(())
         }
     }
-}
-
-/// Player format request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlayerFormatRequest {
-    /// Preferred codec
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codec: Option<String>,
-    /// Preferred channel count
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub channels: Option<u8>,
-    /// Preferred sample rate
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sample_rate: Option<u32>,
-    /// Preferred bit depth
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bit_depth: Option<u8>,
 }
 
 /// Artwork format request

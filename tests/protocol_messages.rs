@@ -3,10 +3,10 @@ use sendspin::protocol::messages::{
     ArtworkSource, ArtworkStateFormat, ArtworkV1Support, AudioFormatSpec, CipherSuite,
     ClientCommand, ClientGoodbye, ClientHello, ClientInit, ClientState, ClientTime, ColorState,
     ControllerCommand, ControllerCommandType, DeviceInfo, GoodbyeReason, ImageFormat, Message,
-    PlaybackState, PlayerCommandType, PlayerFormatRequest, PlayerState, PlayerStateCommand,
-    PlayerV1Support, RepeatMode, ServerTime, SpectrumConfig, SpectrumScale,
-    StreamArtworkChannelConfig, StreamRequestFormat, StreamVisualizerConfig, SupportedPairMethods,
-    UnpairedAccess, VisualizerDataType, VisualizerFormatRequest, VisualizerV1Support,
+    PlaybackState, PlayerCommandType, PlayerState, PlayerStateCommand, PlayerV1Support, RepeatMode,
+    ServerTime, SpectrumConfig, SpectrumScale, StreamArtworkChannelConfig, StreamRequestFormat,
+    StreamVisualizerConfig, SupportedPairMethods, UnpairedAccess, VisualizerDataType,
+    VisualizerFormatRequest, VisualizerV1Support,
 };
 
 // =============================================================================
@@ -879,7 +879,6 @@ fn test_visualizer_negotiation_serialization() {
     }
 
     let request = StreamRequestFormat {
-        player: None,
         artwork: None,
         visualizer: Some(VisualizerFormatRequest {
             types: Some(vec![VisualizerDataType::FPeak]),
@@ -944,12 +943,6 @@ fn test_stream_clear_deserialization() {
 #[test]
 fn test_stream_request_format_serialization() {
     let request = StreamRequestFormat {
-        player: Some(PlayerFormatRequest {
-            codec: Some("pcm".to_string()),
-            channels: Some(2),
-            sample_rate: Some(48000),
-            bit_depth: Some(16),
-        }),
         artwork: Some(ArtworkFormatRequest {
             channel: 0,
             source: Some(ArtworkSource::Album),
@@ -964,10 +957,10 @@ fn test_stream_request_format_serialization() {
     let json = serde_json::to_string(&message).unwrap();
 
     assert!(json.contains("\"type\":\"stream/request-format\""));
-    assert!(json.contains("\"codec\":\"pcm\""));
-    assert!(json.contains("\"channels\":2"));
-    assert!(json.contains("\"sample_rate\":48000"));
-    assert!(json.contains("\"bit_depth\":16"));
+    assert!(
+        !json.contains("\"player\""),
+        "the player leg moved to client/state in RC1"
+    );
     assert!(json.contains("\"source\":\"album\""));
     assert!(json.contains("\"format\":\"jpeg\""));
 }
@@ -975,25 +968,25 @@ fn test_stream_request_format_serialization() {
 #[test]
 fn test_stream_request_format_omits_unspecified_fields() {
     let request = StreamRequestFormat {
-        player: Some(PlayerFormatRequest {
-            codec: Some("pcm".to_string()),
-            channels: None,
-            sample_rate: None,
-            bit_depth: None,
+        artwork: Some(ArtworkFormatRequest {
+            channel: 0,
+            source: Some(ArtworkSource::Album),
+            format: None,
+            media_width: None,
+            media_height: None,
         }),
-        artwork: None,
         visualizer: None,
     };
 
     let json = serde_json::to_string(&Message::StreamRequestFormat(request)).unwrap();
 
     assert!(json.contains("\"type\":\"stream/request-format\""));
-    assert!(json.contains("\"player\""));
-    assert!(json.contains("\"codec\":\"pcm\""));
-    assert!(!json.contains("\"artwork\""));
-    assert!(!json.contains("\"channels\""));
-    assert!(!json.contains("\"sample_rate\""));
-    assert!(!json.contains("\"bit_depth\""));
+    assert!(json.contains("\"artwork\""));
+    assert!(json.contains("\"source\":\"album\""));
+    assert!(!json.contains("\"player\""));
+    assert!(!json.contains("\"visualizer\""));
+    assert!(!json.contains("\"media_width\""));
+    assert!(!json.contains("\"media_height\""));
 }
 
 // =============================================================================

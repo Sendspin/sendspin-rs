@@ -8,10 +8,10 @@ use sendspin::protocol::messages::{
     ArtworkChannel, ArtworkChannelState, ArtworkClientState, ArtworkFormatRequest, ArtworkSource,
     ArtworkStateFormat, ArtworkV1Support, AudioFormatSpec, ClientCommand, ClientState,
     ClientSyncState, ControllerCommandType, GoodbyeReason, ImageFormat, Message, PlayerCommand,
-    PlayerCommandType, PlayerFormatRequest, PlayerState, PlayerStateCommand, PlayerStateUpdate,
-    PlayerV1Support, RepeatMode, ServerActivate, ServerCommand, ServerTime,
-    StreamArtworkChannelConfig, StreamArtworkConfig, StreamClear, StreamEnd, StreamPlayerConfig,
-    StreamRequestFormat, StreamStart, VisualizerDataType, VisualizerFormatRequest,
+    PlayerCommandType, PlayerState, PlayerStateCommand, PlayerStateUpdate, PlayerV1Support,
+    RepeatMode, ServerActivate, ServerCommand, ServerTime, StreamArtworkChannelConfig,
+    StreamArtworkConfig, StreamClear, StreamEnd, StreamPlayerConfig, StreamRequestFormat,
+    StreamStart, VisualizerDataType, VisualizerFormatRequest,
 };
 use sendspin::roles::{ArtworkEvent, ArtworkOutput, VisualizerEvent, VisualizerOutput};
 use sendspin::{MemoryStore, ProtocolClientBuilder};
@@ -434,6 +434,23 @@ async fn recv_stream_request_format(
     }
 }
 
+/// Receive the next client/state, skipping time-sync traffic.
+async fn recv_client_state(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> sendspin::protocol::messages::ClientState {
+    loop {
+        let msg_text = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for client/state")
+            .expect("channel closed");
+        match serde_json::from_str::<Message>(&msg_text).unwrap() {
+            Message::ClientState(state) => break state,
+            Message::ClientTime(_) => continue,
+            other => panic!("expected ClientState, got {:?}", other),
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_connect_sends_initial_state() {
     let (url, mut rx, _handle) = start_test_server().await;
@@ -654,7 +671,7 @@ async fn test_disconnect_sends_goodbye() {
 }
 
 #[tokio::test]
-async fn test_sender_emits_stream_request_format() {
+async fn test_sender_reports_player_format_preference_in_state() {
     let (url, mut rx, server_tx, _handle) = start_server(None).await;
 
     let client = ProtocolClientBuilder::builder()
@@ -675,23 +692,25 @@ async fn test_sender_emits_stream_request_format() {
     assert!(matches!(player.recv().await, Some(PlayerEvent::Start(_))));
 
     conn.sender
-        .request_player_format(PlayerFormatRequest {
-            codec: Some("pcm".to_string()),
-            channels: Some(2),
-            sample_rate: Some(48_000),
-            bit_depth: Some(16),
+        .set_player_format(AudioFormatSpec {
+            codec: "pcm".to_string(),
+            channels: 2,
+            sample_rate: 48_000,
+            bit_depth: 24,
         })
         .await
         .unwrap();
 
-    let request = recv_stream_request_format(&mut rx).await;
-
-    let player = request.player.expect("expected player format request");
-    assert_eq!(player.codec.as_deref(), Some("pcm"));
-    assert_eq!(player.channels, Some(2));
-    assert_eq!(player.sample_rate, Some(48_000));
-    assert_eq!(player.bit_depth, Some(16));
-    assert!(request.artwork.is_none());
+    let state = recv_client_state(&mut rx).await;
+    let format = state
+        .player
+        .expect("player object")
+        .format
+        .expect("format preference reported in client/state");
+    assert_eq!(format.codec, "pcm");
+    assert_eq!(format.channels, 2);
+    assert_eq!(format.sample_rate, 48_000);
+    assert_eq!(format.bit_depth, 24);
 }
 
 #[tokio::test]
@@ -728,7 +747,6 @@ async fn test_sender_emits_artwork_stream_request_format() {
 
     let request = recv_stream_request_format(&mut rx).await;
 
-    assert!(request.player.is_none());
     let artwork = request.artwork.expect("expected artwork format request");
     assert_eq!(artwork.channel, 1);
     assert_eq!(artwork.source, Some(ArtworkSource::Artist));
@@ -758,11 +776,11 @@ async fn test_sender_rejects_empty_stream_request_format() {
         .expect("timed out waiting for initial state")
         .expect("channel closed");
 
-    let result = conn.sender.request_stream_format(None, None).await;
+    let result = conn.sender.request_stream_formats(None, None).await;
 
     match result {
         Err(Error::Protocol(msg)) => assert!(
-            msg.contains("requires a player, artwork, or visualizer request"),
+            msg.contains("requires an artwork or visualizer request"),
             "unexpected protocol error: {msg}"
         ),
         other => panic!("expected protocol error, got {:?}", other),
@@ -770,8 +788,11 @@ async fn test_sender_rejects_empty_stream_request_format() {
 }
 
 #[tokio::test]
-async fn test_sender_rejects_request_format_before_stream_start() {
-    // No stream/start: the server never starts a stream, so the gate stays shut.
+async fn test_player_format_preference_needs_no_active_stream() {
+    // RC1: the format preference lives in client/state and applies to the
+    // next stream/start, so unlike stream/request-format it needs no active
+    // stream. Unadvertised formats are rejected client-side, and clearing
+    // removes the preference from the reported player object.
     let (url, mut rx, _handle) = start_test_server().await;
 
     let client = ProtocolClientBuilder::builder()
@@ -787,19 +808,36 @@ async fn test_sender_rejects_request_format_before_stream_start() {
 
     discard_initial_state(&mut rx).await;
 
-    let result = conn
-        .sender
-        .request_player_format(PlayerFormatRequest {
-            codec: Some("pcm".to_string()),
-            channels: Some(2),
-            sample_rate: Some(48_000),
-            bit_depth: Some(16),
-        })
-        .await;
+    let advertised = AudioFormatSpec {
+        codec: "pcm".to_string(),
+        channels: 2,
+        sample_rate: 48_000,
+        bit_depth: 16,
+    };
+    conn.sender
+        .set_player_format(advertised.clone())
+        .await
+        .unwrap();
+    let state = recv_client_state(&mut rx).await;
+    assert_eq!(
+        state.player.expect("player object").format,
+        Some(advertised)
+    );
 
+    conn.sender.clear_player_format().await.unwrap();
+    let state = recv_client_state(&mut rx).await;
+    assert_eq!(state.player.expect("player object").format, None);
+
+    let unadvertised = AudioFormatSpec {
+        codec: "flac".to_string(),
+        channels: 2,
+        sample_rate: 44_100,
+        bit_depth: 16,
+    };
+    let result = conn.sender.set_player_format(unadvertised).await;
     match result {
         Err(Error::Protocol(msg)) => assert!(
-            msg.contains("active player stream"),
+            msg.contains("supported_formats"),
             "unexpected protocol error: {msg}"
         ),
         other => panic!("expected protocol error, got {:?}", other),
@@ -864,8 +902,9 @@ async fn test_sender_visualizer_request_requires_active_stream() {
 }
 
 #[tokio::test]
-async fn test_sender_rejects_player_request_after_stream_end() {
-    // The player stream starts then ends, so the gate closes again.
+async fn test_player_format_preference_survives_stream_end() {
+    // The preference is stream-independent state: setting it mid-stream and
+    // after stream/end are both legal, and the reported format persists.
     let (url, mut rx, server_tx, _handle) = start_server(None).await;
 
     let client = ProtocolClientBuilder::builder()
@@ -888,23 +927,21 @@ async fn test_sender_rejects_player_request_after_stream_end() {
     server_tx.send(stream_end(None)).unwrap();
     assert!(matches!(player.recv().await, Some(PlayerEvent::End)));
 
-    let result = conn
-        .sender
-        .request_player_format(PlayerFormatRequest {
-            codec: Some("pcm".to_string()),
-            channels: Some(2),
-            sample_rate: Some(48_000),
-            bit_depth: Some(16),
-        })
-        .await;
-
-    match result {
-        Err(Error::Protocol(msg)) => assert!(
-            msg.contains("active player stream"),
-            "unexpected protocol error: {msg}"
-        ),
-        other => panic!("expected protocol error, got {:?}", other),
-    }
+    let advertised = AudioFormatSpec {
+        codec: "pcm".to_string(),
+        channels: 2,
+        sample_rate: 48_000,
+        bit_depth: 24,
+    };
+    conn.sender
+        .set_player_format(advertised.clone())
+        .await
+        .unwrap();
+    let state = recv_client_state(&mut rx).await;
+    assert_eq!(
+        state.player.expect("player object").format,
+        Some(advertised)
+    );
 }
 
 #[tokio::test]

@@ -6,11 +6,10 @@ use crate::error::Error;
 use crate::log_sampling::should_log_sample;
 use crate::protocol::activation::admit;
 use crate::protocol::messages::{
-    ArtworkFormatRequest, ClientCommand, ClientGoodbye, ClientHello, ClientState,
+    ArtworkFormatRequest, AudioFormatSpec, ClientCommand, ClientGoodbye, ClientHello, ClientState,
     ClientStateUpdate, ClientSyncState, ClientTime, ControllerCommand, ControllerCommandType,
-    GoodbyeReason, Message, PlayerFormatRequest, PlayerStateUpdate, RepeatMode, ServerActivate,
-    ServerHello, ServerTime, StreamEnd, StreamRequestFormat, StreamStart, VisualizerDataType,
-    VisualizerFormatRequest,
+    GoodbyeReason, Message, PlayerStateUpdate, RepeatMode, ServerActivate, ServerHello, ServerTime,
+    StreamEnd, StreamRequestFormat, StreamStart, VisualizerDataType, VisualizerFormatRequest,
 };
 use crate::protocol::noise::{
     self, Decryptor, Encryptor, Identity, PskCategory, Session, HANDSHAKE_TIMEOUT,
@@ -276,6 +275,10 @@ pub struct WsSender {
     /// into complete messages when no automatic state reporter is running.
     /// With a reporter, the reporter owns the retained state instead.
     retained_state: Arc<Mutex<ClientState>>,
+    /// Formats advertised in `player_v1_support.supported_formats`, used to
+    /// validate [`Self::set_player_format`] preferences. Empty when the
+    /// client has no player role.
+    player_formats: Arc<Vec<crate::protocol::messages::AudioFormatSpec>>,
 }
 
 impl WsSender {
@@ -432,39 +435,24 @@ impl WsSender {
             .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
-    /// Request a change to the active stream format.
+    /// Request changes to active artwork and/or visualizer stream formats.
     ///
-    /// Sendspin servers may use this advisory message to switch codecs,
-    /// sample rates, artwork dimensions, or other stream properties in
-    /// response to changing network, CPU, or display conditions. Fields left
-    /// as `None` are unconstrained by the client.
+    /// Transitional API retained for the roles not yet migrated in RC1:
+    /// player format selection moved to the `format` preference in
+    /// `client/state` — use [`Self::set_player_format`] instead, which works
+    /// with or without an active stream.
     ///
-    /// A requested component is rejected unless that role's stream is currently
-    /// active (between its `stream/start` and `stream/end`): there is nothing to
+    /// Each supplied component must have a corresponding active stream
+    /// (between its `stream/start` and `stream/end`): there is nothing to
     /// renegotiate for a role the server is not streaming.
-    pub async fn request_stream_format(
-        &self,
-        player: Option<PlayerFormatRequest>,
-        artwork: Option<ArtworkFormatRequest>,
-    ) -> Result<(), Error> {
-        self.request_stream_formats(player, artwork, None).await
-    }
-
-    /// Request changes to any combination of active stream formats.
-    ///
-    /// Each supplied component must have a corresponding active stream. The
-    /// existing [`Self::request_stream_format`] method remains available for
-    /// player/artwork-only callers.
     pub async fn request_stream_formats(
         &self,
-        player: Option<PlayerFormatRequest>,
         artwork: Option<ArtworkFormatRequest>,
         visualizer: Option<VisualizerFormatRequest>,
     ) -> Result<(), Error> {
-        if player.is_none() && artwork.is_none() && visualizer.is_none() {
+        if artwork.is_none() && visualizer.is_none() {
             return Err(Error::Protocol(
-                "stream/request-format requires a player, artwork, or visualizer request"
-                    .to_string(),
+                "stream/request-format requires an artwork or visualizer request".to_string(),
             ));
         }
 
@@ -472,12 +460,6 @@ impl WsSender {
             request
                 .validate()
                 .map_err(|message| Error::Protocol(message.to_string()))?;
-        }
-
-        if player.is_some() && !self.stream_state.is_player_active() {
-            return Err(Error::Protocol(
-                "stream/request-format requires an active player stream".to_string(),
-            ));
         }
 
         if artwork.is_some() && !self.stream_state.is_artwork_active() {
@@ -493,21 +475,15 @@ impl WsSender {
         }
 
         self.send_message(Message::StreamRequestFormat(StreamRequestFormat {
-            player,
             artwork,
             visualizer,
         }))
         .await
     }
 
-    /// Request a change to the active player/audio stream format.
-    pub async fn request_player_format(&self, player: PlayerFormatRequest) -> Result<(), Error> {
-        self.request_stream_format(Some(player), None).await
-    }
-
     /// Request a change to an active artwork stream format.
     pub async fn request_artwork_format(&self, artwork: ArtworkFormatRequest) -> Result<(), Error> {
-        self.request_stream_format(None, Some(artwork)).await
+        self.request_stream_formats(Some(artwork), None).await
     }
 
     /// Request a change to an active visualizer stream format.
@@ -515,8 +491,48 @@ impl WsSender {
         &self,
         visualizer: VisualizerFormatRequest,
     ) -> Result<(), Error> {
-        self.request_stream_formats(None, None, Some(visualizer))
-            .await
+        self.request_stream_formats(None, Some(visualizer)).await
+    }
+
+    /// Set the player's preferred stream format and report it in `client/state`.
+    ///
+    /// The preference must exactly match one of the formats advertised in
+    /// `supported_formats` (`bit_depth` ignored for opus). It applies to the
+    /// next `stream/start`; when a stream is already active the server
+    /// re-derives the format and restarts the stream if it changed. Use
+    /// [`Self::clear_player_format`] to return to the server's default
+    /// format selection.
+    pub async fn set_player_format(&self, format: AudioFormatSpec) -> Result<(), Error> {
+        if self.player_formats.is_empty() {
+            return Err(Error::Protocol(
+                "set_player_format requires a configured player role".to_string(),
+            ));
+        }
+        if !self
+            .player_formats
+            .iter()
+            .any(|advertised| crate::protocol::client_builder::format_matches(&format, advertised))
+        {
+            return Err(Error::Protocol(
+                "player format preference must be one of the advertised supported_formats"
+                    .to_string(),
+            ));
+        }
+        self.set_player_state(PlayerStateUpdate {
+            format: Some(crate::protocol::messages::FormatUpdate::Set(format)),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Clear the player's format preference, returning to the server's
+    /// default format selection, and report it in `client/state`.
+    pub async fn clear_player_format(&self) -> Result<(), Error> {
+        self.set_player_state(PlayerStateUpdate {
+            format: Some(crate::protocol::messages::FormatUpdate::Clear),
+            ..Default::default()
+        })
+        .await
     }
 
     fn send_goodbye(
@@ -1205,6 +1221,13 @@ impl ProtocolClient {
             automatic_player_state,
         } = params;
         let unpaired_access = hello.unpaired_access.enabled;
+        let player_formats = Arc::new(
+            hello
+                .player_v1_support
+                .as_ref()
+                .map(|support| support.supported_formats.clone())
+                .unwrap_or_default(),
+        );
         let (mut write, mut read) = ws_stream.split();
 
         // Setup messages go directly on the sink rather than through the
@@ -1281,6 +1304,7 @@ impl ProtocolClient {
             controls: controls.clone(),
             stream_state: Arc::clone(&stream_state),
             retained_state: Arc::new(Mutex::new(initial_state.clone())),
+            player_formats,
         };
 
         let writer_handle = tokio::spawn(writer_task(
@@ -1382,6 +1406,7 @@ impl ProtocolClient {
             controls: self.guard.sender.controls.clone(),
             stream_state: Arc::clone(&self.stream_state),
             retained_state: Arc::clone(&self.guard.sender.retained_state),
+            player_formats: Arc::clone(&self.guard.sender.player_formats),
         }
         .enter_external_source()
         .await
@@ -1398,6 +1423,7 @@ impl ProtocolClient {
             controls: self.guard.sender.controls.clone(),
             stream_state: Arc::clone(&self.stream_state),
             retained_state: Arc::clone(&self.guard.sender.retained_state),
+            player_formats: Arc::clone(&self.guard.sender.player_formats),
         }
         .exit_external_source(player)
         .await
@@ -1435,6 +1461,7 @@ impl ProtocolClient {
             controls: self.guard.sender.controls.clone(),
             stream_state: self.stream_state,
             retained_state: Arc::clone(&self.guard.sender.retained_state),
+            player_formats: Arc::clone(&self.guard.sender.player_formats),
         };
         let controller = Controller {
             sender: sender.clone(),
@@ -1783,6 +1810,7 @@ mod tests {
                 .1,
                 stream_state,
                 retained_state: Arc::new(Mutex::new(ClientState::default())),
+                player_formats: Arc::new(Vec::new()),
             },
         };
         let mut router = tokio::spawn(router.run(read));
@@ -1862,6 +1890,7 @@ mod tests {
             .1,
             stream_state: Arc::new(StreamState::default()),
             retained_state: Arc::new(Mutex::new(ClientState::default())),
+            player_formats: Arc::new(Vec::new()),
         };
         let task = tokio::spawn(time_sync(
             sender,
