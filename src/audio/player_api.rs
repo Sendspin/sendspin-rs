@@ -669,7 +669,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
     ///
     /// ```rust,no_run
     /// use sendspin::audio::{PlaybackControl, PlayerSession};
-    /// use sendspin::{protocol::messages::PlayerState, WsSender};
+    /// use sendspin::{protocol::messages::PlayerStateUpdate, WsSender};
     ///
     /// async fn handoff(
     ///     session: &mut PlayerSession<PlaybackControl>,
@@ -693,10 +693,10 @@ impl<O: PlayerOutput> PlayerSession<O> {
     /// }
     ///
     /// fn with_session_controls(
-    ///     initial_state: PlayerState,
+    ///     initial_state: PlayerStateUpdate,
     ///     controls: sendspin::audio::AppliedControls,
-    /// ) -> PlayerState {
-    ///     PlayerState {
+    /// ) -> PlayerStateUpdate {
+    ///     PlayerStateUpdate {
     ///         volume: Some(controls.volume),
     ///         muted: Some(controls.muted),
     ///         output_delay_ms: Some(controls.static_delay_ms),
@@ -707,8 +707,8 @@ impl<O: PlayerOutput> PlayerSession<O> {
     /// struct OutputWorker;
     /// impl OutputWorker {
     ///     async fn drop_device_and_ack(&mut self) {}
-    ///     async fn read_player_state(&mut self) -> Result<PlayerState, Box<dyn std::error::Error>> {
-    ///         Ok(PlayerState::default())
+    ///     async fn read_player_state(&mut self) -> Result<PlayerStateUpdate, Box<dyn std::error::Error>> {
+    ///         Ok(PlayerStateUpdate::default())
     ///     }
     ///     async fn create_output(&mut self) -> Result<PlaybackControl, Box<dyn std::error::Error>> {
     ///         todo!()

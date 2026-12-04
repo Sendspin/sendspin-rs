@@ -503,17 +503,98 @@ pub struct ServerTime {
 // =============================================================================
 
 /// Client state update message (wraps role-specific state)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientState {
-    /// Client operational state
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<ClientSyncState>,
+    /// Whether the client is available to participate in Sendspin playback.
+    /// Required on every `client/state` message.
+    pub available: bool,
     /// Player state (if player role active)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub player: Option<PlayerState>,
     /// Artwork state (if artwork role active).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artwork: Option<ArtworkClientState>,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            available: true,
+            player: None,
+            artwork: None,
+        }
+    }
+}
+
+/// A partial update to the retained `client/state`.
+///
+/// `client/state` objects on the wire are complete snapshots; locally the
+/// state reporter retains the last snapshot and merges updates field by
+/// field. `None` leaves the previously reported value unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct ClientStateUpdate {
+    /// Newly reported availability; `None` keeps the last reported value.
+    pub available: Option<bool>,
+    /// Player state patch merged into the retained snapshot.
+    pub player: Option<PlayerStateUpdate>,
+    /// Complete artwork channel state, when included.
+    pub artwork: Option<ArtworkClientState>,
+}
+
+impl From<ClientState> for ClientStateUpdate {
+    fn from(state: ClientState) -> Self {
+        Self {
+            available: Some(state.available),
+            player: state.player.map(Into::into),
+            artwork: state.artwork,
+        }
+    }
+}
+
+/// A partial update to the retained player state snapshot.
+///
+/// Every `None` leaves the corresponding field of the reported
+/// [`PlayerState`] unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct PlayerStateUpdate {
+    /// New reported volume level (0-100).
+    pub volume: Option<u8>,
+    /// New reported mute state.
+    pub muted: Option<bool>,
+    /// New reported output delay in milliseconds (clamped to 0-5000).
+    pub output_delay_ms: Option<u16>,
+    /// New reported minimum startup lead time in milliseconds.
+    pub required_lead_time_ms: Option<u32>,
+    /// New reported minimum ongoing buffer duration in milliseconds.
+    pub min_buffer_ms: Option<u32>,
+    /// New set of supported player commands.
+    pub supported_commands: Option<Vec<PlayerStateCommand>>,
+    /// Format preference change; `None` keeps the reported preference.
+    pub format: Option<FormatUpdate>,
+}
+
+/// A change to the player's reported format preference.
+#[derive(Debug, Clone)]
+pub enum FormatUpdate {
+    /// Report a preferred format, which must be one of the advertised
+    /// supported formats.
+    Set(AudioFormatSpec),
+    /// Stop reporting a preference; the server selects the stream format.
+    Clear,
+}
+
+impl From<PlayerState> for PlayerStateUpdate {
+    fn from(state: PlayerState) -> Self {
+        Self {
+            volume: state.volume,
+            muted: state.muted,
+            output_delay_ms: Some(state.output_delay_ms),
+            required_lead_time_ms: Some(state.required_lead_time_ms),
+            min_buffer_ms: Some(state.min_buffer_ms),
+            supported_commands: Some(state.supported_commands),
+            format: state.format.map(FormatUpdate::Set),
+        }
+    }
 }
 
 /// Requested artwork channel configurations in `client/state`.
@@ -552,27 +633,29 @@ pub enum ArtworkStateFormat {
     Unknown,
 }
 
-/// Player state
+/// Complete player state snapshot in `client/state`.
+///
+/// Every included `player` object carries the full player state; the
+/// required fields are non-optional on the wire. Use
+/// [`PlayerStateUpdate`] to change the retained snapshot field by field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerState {
-    /// Current volume level (0-100)
+    /// Current volume level (0-100); MUST be included if 'volume' is in
+    /// `supported_commands`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<u8>,
-    /// Whether audio is muted
+    /// Whether audio is muted; MUST be included if 'mute' is in
+    /// `supported_commands`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
     /// Output delay in milliseconds (0-5000) to compensate for external speaker/amplifier latency
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub output_delay_ms: Option<u16>,
+    pub output_delay_ms: u16,
     /// Minimum startup lead time in milliseconds.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub required_lead_time_ms: Option<u32>,
-    /// Requested minimum ongoing buffer duration in milliseconds.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub min_buffer_ms: Option<u32>,
-    /// Supported player state commands
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub supported_commands: Option<Vec<PlayerStateCommand>>,
+    pub required_lead_time_ms: u32,
+    /// Requested minimum ongoing buffer duration in milliseconds (0-5000).
+    pub min_buffer_ms: u32,
+    /// Supported player state commands; empty when the player accepts no commands
+    pub supported_commands: Vec<PlayerStateCommand>,
     #[doc = "Preferred audio format, selected from the advertised supported formats."]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<AudioFormatSpec>,
@@ -590,11 +673,15 @@ pub enum PlayerStateCommand {
     SetOutputDelay,
 }
 
-/// Client operational state (top-level in client/state).
+/// Client availability reported to the server.
+///
+/// Maps onto the `available` field of `client/state`: `Synchronized`
+/// reports `available: true` and `ExternalSource` reports `available:
+/// false`. Retained for the local API since the wire field is a boolean.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientSyncState {
-    /// Client's clock filter has converged enough to begin scheduling playback.
+    /// Client is operational and available for Sendspin playback.
     Synchronized,
     /// Client is in use by an external system (e.g., different audio source, HDMI input)
     /// and is not currently participating in Sendspin playback with this server.

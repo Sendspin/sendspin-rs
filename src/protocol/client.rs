@@ -6,10 +6,11 @@ use crate::error::Error;
 use crate::log_sampling::should_log_sample;
 use crate::protocol::activation::admit;
 use crate::protocol::messages::{
-    ArtworkFormatRequest, ClientCommand, ClientGoodbye, ClientHello, ClientState, ClientSyncState,
-    ClientTime, ControllerCommand, ControllerCommandType, GoodbyeReason, Message,
-    PlayerFormatRequest, PlayerState, RepeatMode, ServerActivate, ServerHello, ServerTime,
-    StreamEnd, StreamRequestFormat, StreamStart, VisualizerDataType, VisualizerFormatRequest,
+    ArtworkFormatRequest, ClientCommand, ClientGoodbye, ClientHello, ClientState,
+    ClientStateUpdate, ClientSyncState, ClientTime, ControllerCommand, ControllerCommandType,
+    GoodbyeReason, Message, PlayerFormatRequest, PlayerStateUpdate, RepeatMode, ServerActivate,
+    ServerHello, ServerTime, StreamEnd, StreamRequestFormat, StreamStart, VisualizerDataType,
+    VisualizerFormatRequest,
 };
 use crate::protocol::noise::{
     self, Decryptor, Encryptor, Identity, PskCategory, Session, HANDSHAKE_TIMEOUT,
@@ -60,14 +61,19 @@ async fn writer_task<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut artwork = None;
+    // `available` is required on every `client/state`, so reactivating the
+    // artwork role must resend the last reported availability alongside the
+    // retained artwork object.
+    let mut available = None;
     while let Some(cmd) = rx.recv().await {
         match cmd {
             WriteCommand::ReportArtwork => {
                 if !activation.borrow().is_active(ARTWORK_V1) {
                     continue;
                 }
-                if let Some(artwork) = artwork.clone() {
+                if let (Some(artwork), Some(available)) = (artwork.clone(), available) {
                     let msg = Message::ClientState(ClientState {
+                        available,
                         artwork: Some(artwork),
                         ..Default::default()
                     });
@@ -81,6 +87,7 @@ async fn writer_task<S>(
             }
             WriteCommand::Send { msg, ack } => {
                 if let Message::ClientState(state) = msg.as_ref() {
+                    available = Some(state.available);
                     if let Some(update) = &state.artwork {
                         artwork = Some(update.clone());
                     }
@@ -124,8 +131,9 @@ fn strip_inactive_roles(msg: Message, activation: &ServerActivate) -> Option<Mes
             if !activation.is_active(ARTWORK_V1) {
                 state.artwork = None;
             }
-            (state.state.is_some() || state.player.is_some() || state.artwork.is_some())
-                .then_some(Message::ClientState(state))
+            // `available` is required on every message, so a `client/state`
+            // with all role objects stripped still carries meaningful data.
+            Some(Message::ClientState(state))
         }
         other => Some(other),
     }
@@ -256,20 +264,32 @@ pub struct WsSender {
     /// / `stream/end`, so a consumer that reacts to those messages already
     /// observes the settled state.
     stream_state: Arc<StreamState>,
+    /// Mirror of the last reported `client/state`, used to turn local updates
+    /// into complete messages when no automatic state reporter is running.
+    /// With a reporter, the reporter owns the retained state instead.
+    retained_state: Arc<Mutex<ClientState>>,
 }
 
 impl WsSender {
     /// Send a message to the server.
+    ///
+    /// A `client/state` merges into the retained snapshot: availability and
+    /// each included role object replace what was last reported, and every
+    /// emitted message carries `available` and complete role objects.
     pub async fn send_message(&self, msg: Message) -> Result<(), Error> {
         match msg {
             Message::ClientState(state) => {
                 let Some(reporter) = &self.reporter else {
+                    crate::protocol::state_reporter::note_sent(
+                        &mut self.retained_state.lock(),
+                        &state,
+                    );
                     return self.send_raw(Message::ClientState(state)).await;
                 };
                 let (ack, result) = tokio::sync::oneshot::channel();
                 reporter
                     .send(crate::protocol::state_reporter::Command::State {
-                        state,
+                        update: state.into(),
                         boundary_applied_controls: self.controls.borrow().clone(),
                         ack,
                     })
@@ -280,6 +300,34 @@ impl WsSender {
             }
             message => self.send_raw(message).await,
         }
+    }
+
+    /// Send a local `client/state` update through the state reporter,
+    /// or merge it into the retained snapshot in manual-reporting mode.
+    async fn send_state_update(&self, update: ClientStateUpdate) -> Result<(), Error> {
+        let Some(reporter) = &self.reporter else {
+            let state = {
+                let mut retained = self.retained_state.lock();
+                let artwork = update.artwork.clone();
+                crate::protocol::state_reporter::apply_update(&mut retained, update);
+                ClientState {
+                    artwork,
+                    ..retained.clone()
+                }
+            };
+            return self.send_raw(Message::ClientState(state)).await;
+        };
+        let (ack, result) = tokio::sync::oneshot::channel();
+        reporter
+            .send(crate::protocol::state_reporter::Command::State {
+                update,
+                boundary_applied_controls: self.controls.borrow().clone(),
+                ack,
+            })
+            .map_err(|_| Error::WebSocket("connection closed".to_string()))?;
+        result
+            .await
+            .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
     async fn send_raw(&self, msg: Message) -> Result<(), Error> {
@@ -300,63 +348,28 @@ impl WsSender {
             .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
-    /// Send a top-level client synchronization state update through the state reporter.
+    /// Report a change in this client's availability through the state reporter.
+    ///
+    /// [`ClientSyncState::Synchronized`] reports `available: true` and
+    /// [`ClientSyncState::ExternalSource`] reports `available: false`.
     pub async fn send_sync_state(&self, state: ClientSyncState) -> Result<(), Error> {
-        let Some(reporter) = &self.reporter else {
-            return self
-                .send_message(Message::ClientState(ClientState {
-                    artwork: None,
-                    state: Some(state),
-                    player: None,
-                }))
-                .await;
-        };
-        let (ack, result) = tokio::sync::oneshot::channel();
-        reporter
-            .send(crate::protocol::state_reporter::Command::State {
-                state: ClientState {
-                    artwork: None,
-                    state: Some(state),
-                    player: None,
-                },
-                boundary_applied_controls: self.controls.borrow().clone(),
-                ack,
-            })
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?;
-        result
-            .await
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?
+        self.send_state_update(ClientStateUpdate {
+            available: Some(state == ClientSyncState::Synchronized),
+            ..ClientStateUpdate::default()
+        })
+        .await
     }
 
-    /// Send a partial player state update, merging it into the retained state.
+    /// Send a partial player state update, merging it into the retained snapshot.
     ///
-    /// With automatic reporting, later reports take volume, mute, and static delay
+    /// With automatic reporting, later reports take volume, mute, and output delay
     /// from the session controls, so change those through `PlayerSession::update_controls`.
-    pub async fn set_player_state(&self, player: PlayerState) -> Result<(), Error> {
-        let Some(reporter) = &self.reporter else {
-            return self
-                .send_message(Message::ClientState(ClientState {
-                    artwork: None,
-                    state: None,
-                    player: Some(player),
-                }))
-                .await;
-        };
-        let (ack, result) = tokio::sync::oneshot::channel();
-        reporter
-            .send(crate::protocol::state_reporter::Command::State {
-                state: ClientState {
-                    artwork: None,
-                    state: None,
-                    player: Some(player),
-                },
-                boundary_applied_controls: self.controls.borrow().clone(),
-                ack,
-            })
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?;
-        result
-            .await
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?
+    pub async fn set_player_state(&self, player: PlayerStateUpdate) -> Result<(), Error> {
+        self.send_state_update(ClientStateUpdate {
+            player: Some(player),
+            ..ClientStateUpdate::default()
+        })
+        .await
     }
 
     /// Tell the server this client is temporarily owned by another audio source.
@@ -376,22 +389,25 @@ impl WsSender {
             .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
-    /// Tell the server this client's clock filter has converged enough to resume
-    /// synchronized playback scheduling.
+    /// Tell the server this client is available for Sendspin playback again
+    /// after an external source released the device.
     ///
-    /// Apply volume, mute, or static delay that changed while the external source
+    /// Apply volume, mute, or output delay that changed while the external source
     /// owned the device through [`PlayerSession::update_controls`](crate::audio::PlayerSession::update_controls)
     /// first, since automatic reports take these fields from the session controls.
     /// Hardware/OS mixer changes must be read through platform APIs; this library
     /// only tracks its own software [`GainControl`](crate::audio::GainControl).
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         let Some(reporter) = &self.reporter else {
             return self
-                .send_message(Message::ClientState(ClientState {
-                    artwork: None,
-                    state: Some(ClientSyncState::Synchronized),
+                .send_state_update(ClientStateUpdate {
+                    available: Some(true),
                     player,
-                }))
+                    ..ClientStateUpdate::default()
+                })
                 .await;
         };
         let (ack, result) = tokio::sync::oneshot::channel();
@@ -521,10 +537,9 @@ impl WsSender {
         };
         let (ack, _) = oneshot::channel();
         let _ = reporter.send(crate::protocol::state_reporter::Command::State {
-            state: ClientState {
-                artwork: None,
-                state: None,
-                player: Some(PlayerState::default()),
+            update: ClientStateUpdate {
+                player: Some(PlayerStateUpdate::default()),
+                ..ClientStateUpdate::default()
             },
             boundary_applied_controls: self.controls.borrow().clone(),
             ack,
@@ -1120,7 +1135,10 @@ impl Connection {
     }
 
     /// See [`WsSender::exit_external_source`].
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         self.sender.exit_external_source(player).await
     }
 }
@@ -1212,7 +1230,7 @@ impl ProtocolClient {
             static_delay_ms: initial_state
                 .player
                 .as_ref()
-                .and_then(|p| p.output_delay_ms)
+                .map(|p| p.output_delay_ms)
                 .unwrap_or(0),
         }
         .normalized();
@@ -1228,6 +1246,7 @@ impl ProtocolClient {
                 .then_some(report_tx),
             controls: controls.clone(),
             stream_state: Arc::clone(&stream_state),
+            retained_state: Arc::new(Mutex::new(initial_state.clone())),
         };
 
         let writer_handle =
@@ -1323,18 +1342,23 @@ impl ProtocolClient {
             reporter: self.guard.sender.reporter.clone(),
             controls: self.guard.sender.controls.clone(),
             stream_state: Arc::clone(&self.stream_state),
+            retained_state: Arc::clone(&self.guard.sender.retained_state),
         }
         .enter_external_source()
         .await
     }
 
     /// See [`WsSender::exit_external_source`].
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         WsSender {
             tx: self.out_tx.clone(),
             reporter: self.guard.sender.reporter.clone(),
             controls: self.guard.sender.controls.clone(),
             stream_state: Arc::clone(&self.stream_state),
+            retained_state: Arc::clone(&self.guard.sender.retained_state),
         }
         .exit_external_source(player)
         .await
@@ -1371,6 +1395,7 @@ impl ProtocolClient {
             reporter: self.guard.sender.reporter.clone(),
             controls: self.guard.sender.controls.clone(),
             stream_state: self.stream_state,
+            retained_state: Arc::clone(&self.guard.sender.retained_state),
         };
         let controller = Controller {
             sender: sender.clone(),
@@ -1635,17 +1660,16 @@ mod tests {
         };
         assert_eq!(filtered.artwork, state.artwork);
         activation.active_roles = Some(vec![PLAYER_V1.into()]);
-        assert!(strip_inactive_roles(Message::ClientState(state.clone()), &activation).is_none());
-        let Some(Message::ClientState(filtered)) = strip_inactive_roles(
-            Message::ClientState(ClientState {
-                state: Some(ClientSyncState::Synchronized),
-                ..state
-            }),
-            &activation,
-        ) else {
-            panic!("client-level state was dropped");
+        // Every role object is stripped, but `available` still makes the
+        // message meaningful to send.
+        let Some(Message::ClientState(filtered)) =
+            strip_inactive_roles(Message::ClientState(state.clone()), &activation)
+        else {
+            panic!("availability-only state was dropped");
         };
+        assert!(filtered.player.is_none());
         assert!(filtered.artwork.is_none());
+        assert!(filtered.available);
     }
 
     struct FakeClock(AtomicI64);
@@ -1707,6 +1731,7 @@ mod tests {
                 })
                 .1,
                 stream_state,
+                retained_state: Arc::new(Mutex::new(ClientState::default())),
             },
         };
         let mut router = tokio::spawn(router.run(read));
@@ -1784,6 +1809,7 @@ mod tests {
             })
             .1,
             stream_state: Arc::new(StreamState::default()),
+            retained_state: Arc::new(Mutex::new(ClientState::default())),
         };
         let task = tokio::spawn(time_sync(
             sender,

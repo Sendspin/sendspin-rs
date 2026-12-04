@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::protocol::client::{Connection, ConnectionGuard, Controller, WsSender};
 use crate::protocol::listener::ProtocolListener;
 use crate::protocol::messages::{
-    Activity, GoodbyeReason, Message, PlayerState, ServerActivate, ServerHello,
+    Activity, GoodbyeReason, Message, PlayerStateUpdate, ServerActivate, ServerHello,
 };
 use crate::roles::{ArtworkReceiver, VisualizerReceiver};
 use crate::sync::ClockSync;
@@ -119,7 +119,10 @@ impl ManagedConnection {
     }
 
     /// See [`WsSender::exit_external_source`].
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         self.sender.exit_external_source(player).await
     }
 }

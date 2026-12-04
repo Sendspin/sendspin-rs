@@ -1,10 +1,10 @@
 use sendspin::protocol::messages::{
     Activity, ArtworkChannel, ArtworkChannelState, ArtworkClientState, ArtworkFormatRequest,
     ArtworkSource, ArtworkStateFormat, ArtworkV1Support, AudioFormatSpec, CipherSuite,
-    ClientCommand, ClientGoodbye, ClientHello, ClientInit, ClientState, ClientSyncState,
-    ClientTime, ColorState, ControllerCommand, ControllerCommandType, DeviceInfo, GoodbyeReason,
-    ImageFormat, Message, PlaybackState, PlayerCommandType, PlayerFormatRequest, PlayerState,
-    PlayerStateCommand, PlayerV1Support, RepeatMode, ServerTime, SpectrumConfig, SpectrumScale,
+    ClientCommand, ClientGoodbye, ClientHello, ClientInit, ClientState, ClientTime, ColorState,
+    ControllerCommand, ControllerCommandType, DeviceInfo, GoodbyeReason, ImageFormat, Message,
+    PlaybackState, PlayerCommandType, PlayerFormatRequest, PlayerState, PlayerStateCommand,
+    PlayerV1Support, RepeatMode, ServerTime, SpectrumConfig, SpectrumScale,
     StreamArtworkChannelConfig, StreamRequestFormat, StreamVisualizerConfig, SupportedPairMethods,
     UnpairedAccess, VisualizerDataType, VisualizerFormatRequest, VisualizerV1Support,
 };
@@ -181,14 +181,14 @@ fn test_player_state_rc1_fields_roundtrip() {
         "format": {"codec": "flac", "channels": 2, "sample_rate": 48000, "bit_depth": 24}
     });
     let player: PlayerState = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(player.output_delay_ms, Some(123));
+    assert_eq!(player.output_delay_ms, 123);
     assert_eq!(
         player.supported_commands,
-        Some(vec![
+        vec![
             PlayerStateCommand::Volume,
             PlayerStateCommand::Mute,
             PlayerStateCommand::SetOutputDelay
-        ])
+        ]
     );
     assert_eq!(serde_json::to_value(player).unwrap(), value);
 }
@@ -329,14 +329,14 @@ fn test_server_hello_deserialization() {
 fn test_client_state_serialization() {
     let state = ClientState {
         artwork: None,
-        state: Some(ClientSyncState::Synchronized),
+        available: true,
         player: Some(PlayerState {
             volume: Some(100),
             muted: Some(false),
-            output_delay_ms: Some(0),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: None,
+            output_delay_ms: 0,
+            required_lead_time_ms: 500,
+            min_buffer_ms: 500,
+            supported_commands: Vec::new(),
             format: None,
         }),
     };
@@ -345,23 +345,23 @@ fn test_client_state_serialization() {
     let json = serde_json::to_string(&message).unwrap();
 
     assert!(json.contains("\"type\":\"client/state\""));
-    assert!(json.contains("\"state\":\"synchronized\""));
+    assert!(json.contains("\"available\":true"));
     assert!(json.contains("\"volume\":100"));
     assert!(json.contains("\"output_delay_ms\":0"));
 }
 
 #[test]
-fn test_client_sync_state_external_source() {
+fn test_client_state_reports_unavailable_for_external_source() {
     let state = ClientState {
         artwork: None,
-        state: Some(ClientSyncState::ExternalSource),
+        available: false,
         player: None,
     };
 
     let message = Message::ClientState(state);
     let json = serde_json::to_string(&message).unwrap();
 
-    assert!(json.contains("\"state\":\"external_source\""));
+    assert!(json.contains("\"available\":false"));
 }
 
 #[test]
@@ -1146,6 +1146,7 @@ fn test_client_state_artwork_roundtrip() {
     let json = serde_json::json!({
         "type": "client/state",
         "payload": {
+            "available": true,
             "artwork": {
                 "channels": [
                     {"source": "album", "format": "jpeg", "width": 640, "height": 480},
@@ -1159,7 +1160,7 @@ fn test_client_state_artwork_roundtrip() {
     let Message::ClientState(state) = &message else {
         panic!("expected client/state");
     };
-    assert!(state.state.is_none());
+    assert!(state.available);
     assert!(state.player.is_none());
     let artwork = state.artwork.as_ref().unwrap();
     assert_eq!(artwork.channels.len(), 3);
@@ -1546,13 +1547,17 @@ fn test_null_payload_rejected() {
 }
 
 #[test]
-fn test_client_state_empty_payload_accepted() {
-    // ClientState with player: None should be valid
+fn test_client_state_empty_payload_rejected() {
+    // `available` is required; an empty payload is malformed.
     let json = r#"{"type": "client/state", "payload": {}}"#;
     let result = serde_json::from_str::<Message>(json);
-    assert!(result.is_ok());
-    match result.unwrap() {
-        Message::ClientState(state) => assert!(state.player.is_none()),
+    assert!(result.is_err());
+    let json = r#"{"type": "client/state", "payload": {"available": true}}"#;
+    match serde_json::from_str::<Message>(json).unwrap() {
+        Message::ClientState(state) => {
+            assert!(state.available);
+            assert!(state.player.is_none());
+        }
         _ => panic!("Expected ClientState"),
     }
 }
@@ -1595,10 +1600,15 @@ fn test_player_state_ignores_legacy_state_field() {
     let json = r#"{
         "type": "client/state",
         "payload": {
+            "available": true,
             "player": {
                 "state": "error",
                 "volume": 50,
-                "muted": true
+                "muted": true,
+                "output_delay_ms": 0,
+                "required_lead_time_ms": 0,
+                "min_buffer_ms": 0,
+                "supported_commands": []
             }
         }
     }"#;
@@ -1607,13 +1617,13 @@ fn test_player_state_ignores_legacy_state_field() {
 
     match message {
         Message::ClientState(cs) => {
-            assert!(cs.state.is_none());
+            assert!(cs.available);
 
             let player = cs.player.expect("Expected player");
             assert_eq!(player.volume, Some(50));
             assert_eq!(player.muted, Some(true));
-            assert!(player.output_delay_ms.is_none());
-            assert!(player.supported_commands.is_none());
+            assert_eq!(player.output_delay_ms, 0);
+            assert!(player.supported_commands.is_empty());
         }
         _ => panic!("Expected ClientState"),
     }
@@ -1624,14 +1634,14 @@ fn test_player_state_ignores_legacy_state_field() {
 fn test_player_state_supported_commands_roundtrip() {
     let state = ClientState {
         artwork: None,
-        state: Some(ClientSyncState::Synchronized),
+        available: true,
         player: Some(PlayerState {
             volume: Some(100),
             muted: Some(false),
-            output_delay_ms: Some(0),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: Some(vec![PlayerStateCommand::SetOutputDelay]),
+            output_delay_ms: 0,
+            required_lead_time_ms: 500,
+            min_buffer_ms: 500,
+            supported_commands: vec![PlayerStateCommand::SetOutputDelay],
             format: None,
         }),
     };
@@ -1646,10 +1656,10 @@ fn test_player_state_supported_commands_roundtrip() {
     match parsed {
         Message::ClientState(cs) => {
             let player = cs.player.expect("Expected player");
-            let cmds = player
-                .supported_commands
-                .expect("Expected supported_commands");
-            assert_eq!(cmds, vec![PlayerStateCommand::SetOutputDelay]);
+            assert_eq!(
+                player.supported_commands,
+                vec![PlayerStateCommand::SetOutputDelay]
+            );
         }
         _ => panic!("Expected ClientState"),
     }

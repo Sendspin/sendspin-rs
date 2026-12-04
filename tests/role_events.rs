@@ -7,8 +7,8 @@ use sendspin::audio::{
 };
 use sendspin::protocol::client::binary_types;
 use sendspin::protocol::messages::{
-    ArtworkSource, AudioFormatSpec, ClientSyncState, ImageFormat, Message, PlayerCommand,
-    PlayerCommandType, PlayerState, PlayerStateCommand, PlayerV1Support, ServerCommand,
+    ArtworkSource, AudioFormatSpec, ImageFormat, Message, PlayerCommand, PlayerCommandType,
+    PlayerState, PlayerStateCommand, PlayerStateUpdate, PlayerV1Support, ServerCommand,
     StreamArtworkChannelConfig, StreamArtworkConfig, StreamClear, StreamEnd, StreamPlayerConfig,
     StreamStart, StreamVisualizerConfig, VisualizerDataType,
 };
@@ -1083,10 +1083,10 @@ async fn reporter_waits_for_applied_output_and_preserves_initial_fields() {
     let initial = PlayerState {
         volume: Some(80),
         muted: Some(false),
-        output_delay_ms: Some(7),
-        required_lead_time_ms: Some(120),
-        min_buffer_ms: Some(240),
-        supported_commands: Some(vec![PlayerStateCommand::SetOutputDelay]),
+        output_delay_ms: 7,
+        required_lead_time_ms: 120,
+        min_buffer_ms: 240,
+        supported_commands: vec![PlayerStateCommand::SetOutputDelay],
         format: None,
     };
     let mut f = fixture_with(Some(initial), true).await;
@@ -1129,11 +1129,11 @@ async fn reporter_waits_for_applied_output_and_preserves_initial_fields() {
     let state = next_state(&mut f.observed).await;
     let player = state.player.unwrap();
     assert_eq!(player.volume, Some(41));
-    assert_eq!(player.required_lead_time_ms, Some(120));
-    assert_eq!(player.min_buffer_ms, Some(240));
+    assert_eq!(player.required_lead_time_ms, 120);
+    assert_eq!(player.min_buffer_ms, 240);
     assert_eq!(
         player.supported_commands,
-        Some(vec![PlayerStateCommand::SetOutputDelay])
+        vec![PlayerStateCommand::SetOutputDelay]
     );
 }
 
@@ -1143,7 +1143,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
         Some(PlayerState {
             volume: None,
             muted: None,
-            output_delay_ms: Some(3),
+            output_delay_ms: 3,
             ..Default::default()
         }),
         true,
@@ -1166,7 +1166,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
         )
         .unwrap();
     let player = next_state(&mut f.observed).await.player.unwrap();
-    assert_eq!(player.output_delay_ms, Some(19));
+    assert_eq!(player.output_delay_ms, 19);
     assert_eq!(player.volume, None);
     assert_eq!(player.muted, None);
     session
@@ -1176,7 +1176,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
         })
         .unwrap();
     let player = next_state(&mut f.observed).await.player.unwrap();
-    assert_eq!(player.output_delay_ms, Some(22));
+    assert_eq!(player.output_delay_ms, 22);
     assert!(
         f.observed.try_recv().is_err(),
         "equal local controls are deduplicated"
@@ -1189,9 +1189,9 @@ async fn external_source_suppresses_auto_reports_and_exit_merges_partial_state()
         Some(PlayerState {
             volume: Some(50),
             muted: Some(false),
-            output_delay_ms: Some(4),
-            required_lead_time_ms: Some(9),
-            min_buffer_ms: Some(18),
+            output_delay_ms: 4,
+            required_lead_time_ms: 9,
+            min_buffer_ms: 18,
             ..Default::default()
         }),
         true,
@@ -1200,10 +1200,7 @@ async fn external_source_suppresses_auto_reports_and_exit_merges_partial_state()
     let split = f.client.split();
     let session = split.player.attach(Events::default());
     split.sender.enter_external_source().await.unwrap();
-    assert_eq!(
-        next_state(&mut f.observed).await.state,
-        Some(ClientSyncState::ExternalSource)
-    );
+    assert!(!next_state(&mut f.observed).await.available);
     session
         .update_controls(sendspin::audio::ControlUpdate {
             volume: Some(33),
@@ -1216,7 +1213,7 @@ async fn external_source_suppresses_auto_reports_and_exit_merges_partial_state()
     );
     split
         .sender
-        .exit_external_source(Some(PlayerState {
+        .exit_external_source(Some(PlayerStateUpdate {
             muted: Some(true),
             ..Default::default()
         }))
@@ -1224,11 +1221,11 @@ async fn external_source_suppresses_auto_reports_and_exit_merges_partial_state()
         .unwrap();
     let state = next_state(&mut f.observed).await;
     let player = state.player.unwrap();
-    assert_eq!(state.state, Some(ClientSyncState::Synchronized));
+    assert!(state.available);
     assert_eq!(player.volume, Some(33));
     assert_eq!(player.muted, Some(true));
-    assert_eq!(player.required_lead_time_ms, Some(9));
-    assert_eq!(player.min_buffer_ms, Some(18));
+    assert_eq!(player.required_lead_time_ms, 9);
+    assert_eq!(player.min_buffer_ms, 18);
 }
 
 #[tokio::test]
@@ -1237,7 +1234,7 @@ async fn manual_partial_player_state_persists_into_next_automatic_report() {
         Some(PlayerState {
             volume: Some(60),
             muted: Some(false),
-            output_delay_ms: Some(1),
+            output_delay_ms: 1,
             ..Default::default()
         }),
         true,
@@ -1247,7 +1244,7 @@ async fn manual_partial_player_state_persists_into_next_automatic_report() {
     let session = split.player.attach(Events::default());
     split
         .sender
-        .set_player_state(PlayerState {
+        .set_player_state(PlayerStateUpdate {
             required_lead_time_ms: Some(77),
             min_buffer_ms: Some(88),
             ..Default::default()
@@ -1263,8 +1260,8 @@ async fn manual_partial_player_state_persists_into_next_automatic_report() {
         .unwrap();
     let player = next_state(&mut f.observed).await.player.unwrap();
     assert_eq!(player.volume, Some(61));
-    assert_eq!(player.required_lead_time_ms, Some(77));
-    assert_eq!(player.min_buffer_ms, Some(88));
+    assert_eq!(player.required_lead_time_ms, 77);
+    assert_eq!(player.min_buffer_ms, 88);
 }
 
 #[tokio::test]
@@ -1281,14 +1278,14 @@ async fn automatic_player_state_false_keeps_manual_marker_order_without_auto_rep
     let session = split.player.attach(Events::default());
     split
         .sender
-        .set_player_state(PlayerState {
+        .set_player_state(PlayerStateUpdate {
             min_buffer_ms: Some(12),
             ..Default::default()
         })
         .await
         .expect("opt-out sender writes manual state directly");
     let state = next_state(&mut f.observed).await;
-    assert_eq!(state.player.unwrap().min_buffer_ms, Some(12));
+    assert_eq!(state.player.unwrap().min_buffer_ms, 12);
     session
         .update_controls(sendspin::audio::ControlUpdate {
             volume: Some(71),
@@ -1303,13 +1300,13 @@ async fn automatic_player_state_false_keeps_manual_marker_order_without_auto_rep
 }
 
 #[tokio::test]
-async fn raw_client_state_partial_patch_retains_full_state_for_next_auto_report() {
+async fn player_state_update_retains_full_state_for_next_auto_report() {
     let mut f = fixture_with(
         Some(PlayerState {
             volume: Some(60),
             muted: Some(false),
-            output_delay_ms: Some(1),
-            required_lead_time_ms: Some(77),
+            output_delay_ms: 1,
+            required_lead_time_ms: 77,
             ..Default::default()
         }),
         true,
@@ -1319,20 +1316,14 @@ async fn raw_client_state_partial_patch_retains_full_state_for_next_auto_report(
     let session = split.player.attach(Events::default());
     split
         .sender
-        .send_message(Message::ClientState(
-            sendspin::protocol::messages::ClientState {
-                artwork: None,
-                state: None,
-                player: Some(PlayerState {
-                    min_buffer_ms: Some(88),
-                    ..Default::default()
-                }),
-            },
-        ))
+        .set_player_state(PlayerStateUpdate {
+            min_buffer_ms: Some(88),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let state = next_state(&mut f.observed).await;
-    assert_eq!(state.player.unwrap().required_lead_time_ms, Some(77));
+    assert_eq!(state.player.unwrap().required_lead_time_ms, 77);
     session
         .update_controls(sendspin::audio::ControlUpdate {
             volume: Some(61),
@@ -1341,17 +1332,17 @@ async fn raw_client_state_partial_patch_retains_full_state_for_next_auto_report(
         .unwrap();
     let player = next_state(&mut f.observed).await.player.unwrap();
     assert_eq!(player.volume, Some(61));
-    assert_eq!(player.min_buffer_ms, Some(88));
-    assert_eq!(player.required_lead_time_ms, Some(77));
+    assert_eq!(player.min_buffer_ms, 88);
+    assert_eq!(player.required_lead_time_ms, 77);
 }
 
 #[tokio::test]
-async fn raw_external_source_state_suppresses_pending_control_report() {
+async fn unavailable_state_suppresses_pending_control_report() {
     let mut f = fixture_with(
         Some(PlayerState {
             volume: Some(50),
             muted: Some(false),
-            output_delay_ms: Some(4),
+            output_delay_ms: 4,
             ..Default::default()
         }),
         true,
@@ -1364,16 +1355,13 @@ async fn raw_external_source_state_suppresses_pending_control_report() {
         .send_message(Message::ClientState(
             sendspin::protocol::messages::ClientState {
                 artwork: None,
-                state: Some(ClientSyncState::ExternalSource),
+                available: false,
                 player: None,
             },
         ))
         .await
         .unwrap();
-    assert_eq!(
-        next_state(&mut f.observed).await.state,
-        Some(ClientSyncState::ExternalSource)
-    );
+    assert!(!next_state(&mut f.observed).await.available);
     session
         .update_controls(sendspin::audio::ControlUpdate {
             volume: Some(30),
@@ -1386,7 +1374,7 @@ async fn raw_external_source_state_suppresses_pending_control_report() {
         .send_message(Message::ClientState(
             sendspin::protocol::messages::ClientState {
                 artwork: None,
-                state: Some(ClientSyncState::Synchronized),
+                available: true,
                 player: Some(PlayerState {
                     muted: Some(true),
                     ..Default::default()

@@ -107,8 +107,9 @@ pub struct ProtocolClientBuilderFields {
     artwork_v1_support: Option<ArtworkV1Support>,
     #[builder(default = None, setter(transform = |x: VisualizerV1Support| Some(x)))]
     visualizer_v1_support: Option<VisualizerV1Support>,
-    /// Initial top-level operational state sent in the first `client/state`.
-    /// [`ClientSyncState::ExternalSource`] when another source owns playback.
+    /// Initial availability sent in the first `client/state`: the client
+    /// reports `available: false` under [`ClientSyncState::ExternalSource`]
+    /// when another source owns playback, `available: true` otherwise.
     #[builder(default = ClientSyncState::Synchronized)]
     initial_sync_state: ClientSyncState,
     /// Must set `volume` or `muted` when the player advertises the matching command.
@@ -263,9 +264,7 @@ impl ProtocolClientBuilder {
             let hello_advertises =
                 |command: &str| support.supported_commands.iter().any(|c| c == command);
             let state_advertises = |command: PlayerStateCommand| {
-                player
-                    .and_then(|p| p.supported_commands.as_ref())
-                    .is_some_and(|commands| commands.contains(&command))
+                player.is_some_and(|p| p.supported_commands.contains(&command))
             };
             if (hello_advertises("volume") || state_advertises(PlayerStateCommand::Volume))
                 && player.and_then(|p| p.volume).is_none()
@@ -337,7 +336,7 @@ impl ProtocolClientBuilder {
         };
 
         let initial_state = ClientState {
-            state: Some(self.initial_sync_state),
+            available: self.initial_sync_state == ClientSyncState::Synchronized,
             player: self.initial_player_state.map(clamp_player_state),
             artwork,
         };
@@ -369,12 +368,8 @@ fn format_matches(a: &AudioFormatSpec, b: &AudioFormatSpec) -> bool {
 /// Clamp the client-reported timing fields of a player state to the
 /// RC1 ranges.
 fn clamp_player_state(mut player: PlayerState) -> PlayerState {
-    if let Some(delay) = player.output_delay_ms {
-        player.output_delay_ms = Some(delay.min(MAX_TIMING_MS as u16));
-    }
-    if let Some(buffer) = player.min_buffer_ms {
-        player.min_buffer_ms = Some(buffer.min(MAX_TIMING_MS));
-    }
+    player.output_delay_ms = player.output_delay_ms.min(MAX_TIMING_MS as u16);
+    player.min_buffer_ms = player.min_buffer_ms.min(MAX_TIMING_MS);
     player
 }
 
@@ -545,9 +540,9 @@ mod tests {
     #[test]
     fn initial_state_clamps_timing_fields_to_pinned_bounds() {
         let builder = player_builder(PlayerState {
-            output_delay_ms: Some(9_999),
-            required_lead_time_ms: Some(250),
-            min_buffer_ms: Some(u32::MAX),
+            output_delay_ms: 9_999,
+            required_lead_time_ms: 250,
+            min_buffer_ms: u32::MAX,
             ..PlayerState::default()
         });
         let player = builder
@@ -556,18 +551,18 @@ mod tests {
             .initial_state
             .player
             .expect("player state");
-        assert_eq!(player.output_delay_ms, Some(5_000));
-        assert_eq!(player.min_buffer_ms, Some(5_000));
+        assert_eq!(player.output_delay_ms, 5_000);
+        assert_eq!(player.min_buffer_ms, 5_000);
         // required_lead_time_ms has no upper bound in the spec.
-        assert_eq!(player.required_lead_time_ms, Some(250));
+        assert_eq!(player.required_lead_time_ms, 250);
     }
 
     #[test]
     fn initial_state_preserves_in_range_timing_fields() {
         for (delay, buffer) in [(0_u16, 0_u32), (5_000, 5_000), (123, 456)] {
             let builder = player_builder(PlayerState {
-                output_delay_ms: Some(delay),
-                min_buffer_ms: Some(buffer),
+                output_delay_ms: delay,
+                min_buffer_ms: buffer,
                 ..PlayerState::default()
             });
             let player = builder
@@ -576,8 +571,8 @@ mod tests {
                 .initial_state
                 .player
                 .expect("player state");
-            assert_eq!(player.output_delay_ms, Some(delay));
-            assert_eq!(player.min_buffer_ms, Some(buffer));
+            assert_eq!(player.output_delay_ms, delay);
+            assert_eq!(player.min_buffer_ms, buffer);
         }
     }
 

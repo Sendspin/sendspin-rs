@@ -183,12 +183,12 @@ async fn test_state_advertised_commands_require_initial_values() {
     };
     let missing_volume = PlayerState {
         muted: Some(false),
-        supported_commands: Some(vec![PlayerStateCommand::Volume, PlayerStateCommand::Mute]),
+        supported_commands: vec![PlayerStateCommand::Volume, PlayerStateCommand::Mute],
         ..PlayerState::default()
     };
     let missing_mute = PlayerState {
         volume: Some(30),
-        supported_commands: Some(vec![PlayerStateCommand::Volume, PlayerStateCommand::Mute]),
+        supported_commands: vec![PlayerStateCommand::Volume, PlayerStateCommand::Mute],
         ..PlayerState::default()
     };
     for state in [missing_volume, missing_mute] {
@@ -200,11 +200,11 @@ async fn test_state_advertised_commands_require_initial_values() {
     let complete = PlayerState {
         volume: Some(30),
         muted: Some(false),
-        supported_commands: Some(vec![
+        supported_commands: vec![
             PlayerStateCommand::Volume,
             PlayerStateCommand::Mute,
             PlayerStateCommand::SetOutputDelay,
-        ]),
+        ],
         ..PlayerState::default()
     };
     assert!(builder(complete).listen("127.0.0.1:0").await.is_ok());
@@ -218,11 +218,11 @@ async fn test_read_only_volume_and_empty_commands_build() {
         PlayerState {
             volume: Some(30),
             muted: Some(true),
-            supported_commands: Some(vec![]),
+            supported_commands: vec![],
             ..PlayerState::default()
         },
         PlayerState {
-            supported_commands: Some(vec![]),
+            supported_commands: vec![],
             ..PlayerState::default()
         },
         PlayerState::default(),

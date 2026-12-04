@@ -9,8 +9,8 @@ use sendspin::audio::decode::{Decoder, PcmDecoder};
 use sendspin::audio::{AudioBuffer, AudioFormat, Codec, OutputError, PlayerEvent, PlayerOutput};
 use sendspin::protocol::client::binary_types;
 use sendspin::protocol::messages::{
-    AudioFormatSpec, ClientCommand, ClientSyncState, GoodbyeReason, Message, PlayerState,
-    PlayerV1Support, StreamPlayerConfig, StreamStart,
+    AudioFormatSpec, ClientCommand, GoodbyeReason, Message, PlayerState, PlayerV1Support,
+    StreamPlayerConfig, StreamStart,
 };
 use sendspin::{MemoryStore, ProtocolClientBuilder};
 use std::sync::{Arc, Mutex};
@@ -217,10 +217,10 @@ async fn test_listen_accepts_and_drives_handshake() {
         .initial_player_state(PlayerState {
             volume: Some(60),
             muted: Some(false),
-            output_delay_ms: Some(10),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: None,
+            output_delay_ms: 10,
+            required_lead_time_ms: 500,
+            min_buffer_ms: 500,
+            supported_commands: Vec::new(),
             format: None,
         })
         .build();
@@ -254,10 +254,10 @@ async fn test_listen_accepts_and_drives_handshake() {
         serde_json::from_str(&first_after_hello).expect("client/state must deserialize");
     match parsed {
         Message::ClientState(cs) => {
-            assert_eq!(cs.state, Some(ClientSyncState::Synchronized));
+            assert!(cs.available);
             let player = cs.player.expect("expected initial player state");
             assert_eq!(player.volume, Some(60));
-            assert_eq!(player.output_delay_ms, Some(10));
+            assert_eq!(player.output_delay_ms, 10);
         }
         other => panic!("expected ClientState as first post-hello frame, got {other:?}"),
     }

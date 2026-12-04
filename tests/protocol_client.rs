@@ -8,10 +8,10 @@ use sendspin::protocol::messages::{
     ArtworkChannel, ArtworkChannelState, ArtworkClientState, ArtworkFormatRequest, ArtworkSource,
     ArtworkStateFormat, ArtworkV1Support, AudioFormatSpec, ClientCommand, ClientState,
     ClientSyncState, ControllerCommandType, GoodbyeReason, ImageFormat, Message, PlayerCommand,
-    PlayerCommandType, PlayerFormatRequest, PlayerState, PlayerV1Support, RepeatMode,
-    ServerActivate, ServerCommand, ServerTime, StreamArtworkChannelConfig, StreamArtworkConfig,
-    StreamClear, StreamEnd, StreamPlayerConfig, StreamRequestFormat, StreamStart,
-    VisualizerDataType, VisualizerFormatRequest,
+    PlayerCommandType, PlayerFormatRequest, PlayerState, PlayerStateUpdate, PlayerV1Support,
+    RepeatMode, ServerActivate, ServerCommand, ServerTime, StreamArtworkChannelConfig,
+    StreamArtworkConfig, StreamClear, StreamEnd, StreamPlayerConfig, StreamRequestFormat,
+    StreamStart, VisualizerDataType, VisualizerFormatRequest,
 };
 use sendspin::roles::{ArtworkEvent, ArtworkOutput, VisualizerEvent, VisualizerOutput};
 use sendspin::{MemoryStore, ProtocolClientBuilder};
@@ -171,7 +171,7 @@ async fn player_activation_preserves_reporting_contract(automatic: bool) {
         .player_v1_support(player_support())
         .initial_player_state(PlayerState {
             volume: Some(50),
-            min_buffer_ms: Some(120),
+            min_buffer_ms: 120,
             ..Default::default()
         })
         .automatic_player_state(automatic)
@@ -222,7 +222,7 @@ async fn player_activation_preserves_reporting_contract(automatic: bool) {
             .is_err());
             connection
                 .sender
-                .set_player_state(PlayerState {
+                .set_player_state(PlayerStateUpdate {
                     volume: Some(60),
                     min_buffer_ms: Some(120),
                     ..Default::default()
@@ -234,7 +234,7 @@ async fn player_activation_preserves_reporting_contract(automatic: bool) {
         assert!(state.artwork.is_none());
         let player = state.player.unwrap();
         assert_eq!(player.volume, Some(if automatic { 50 } else { 60 }));
-        assert_eq!(player.min_buffer_ms, Some(120));
+        assert_eq!(player.min_buffer_ms, 120);
         server_tx
             .send(
                 serde_json::to_string(&Message::ServerActivate(ServerActivate {
@@ -455,10 +455,10 @@ async fn test_connect_sends_initial_state() {
         .initial_player_state(PlayerState {
             volume: Some(75),
             muted: Some(false),
-            output_delay_ms: Some(100),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: None,
+            output_delay_ms: 100,
+            required_lead_time_ms: 500,
+            min_buffer_ms: 500,
+            supported_commands: Vec::new(),
             format: None,
         })
         .build();
@@ -478,11 +478,11 @@ async fn test_connect_sends_initial_state() {
     let parsed: Message = serde_json::from_str(&first_msg).unwrap();
     match parsed {
         Message::ClientState(cs) => {
-            assert_eq!(cs.state, Some(ClientSyncState::Synchronized));
+            assert!(cs.available);
             let player = cs.player.expect("expected player state");
             assert_eq!(player.volume, Some(75));
             assert_eq!(player.muted, Some(false));
-            assert_eq!(player.output_delay_ms, Some(100));
+            assert_eq!(player.output_delay_ms, 100);
         }
         other => panic!("expected ClientState, got {:?}", other),
     }
@@ -501,7 +501,7 @@ async fn test_connect_without_player_state_sends_state_without_player() {
 
     let _client = builder.connect(&url).await.unwrap();
 
-    // Builder always sends client/state (with state=Synchronized), even without player state
+    // Builder always sends client/state (with available=true), even without player state
     let first_msg = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
         .await
         .expect("timed out waiting for message")
@@ -510,7 +510,7 @@ async fn test_connect_without_player_state_sends_state_without_player() {
     let parsed: Message = serde_json::from_str(&first_msg).unwrap();
     match parsed {
         Message::ClientState(cs) => {
-            assert_eq!(cs.state, Some(ClientSyncState::Synchronized));
+            assert!(cs.available);
             assert!(cs.player.is_none(), "expected no player state");
         }
         other => panic!("expected ClientState, got {:?}", other),
@@ -543,7 +543,7 @@ async fn test_no_player_sender_can_send_sync_state_without_reporter() {
             .expect("server channel closed");
         match serde_json::from_str::<Message>(&message).unwrap() {
             Message::ClientState(cs) => {
-                assert_eq!(cs.state, Some(ClientSyncState::ExternalSource));
+                assert!(!cs.available);
                 assert!(cs.player.is_none());
                 break;
             }
@@ -575,7 +575,7 @@ async fn test_connect_can_send_initial_external_source_state() {
     let parsed: Message = serde_json::from_str(&first_msg).unwrap();
     match parsed {
         Message::ClientState(cs) => {
-            assert_eq!(cs.state, Some(ClientSyncState::ExternalSource));
+            assert!(!cs.available);
             assert!(cs.player.is_none(), "expected no player state");
         }
         other => panic!("expected ClientState, got {:?}", other),
@@ -595,10 +595,10 @@ async fn test_connect_initial_external_source_preserves_player_state() {
         .initial_player_state(PlayerState {
             volume: Some(23),
             muted: Some(true),
-            output_delay_ms: Some(250),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: None,
+            output_delay_ms: 250,
+            required_lead_time_ms: 500,
+            min_buffer_ms: 500,
+            supported_commands: Vec::new(),
             format: None,
         })
         .build();
@@ -613,11 +613,11 @@ async fn test_connect_initial_external_source_preserves_player_state() {
     let parsed: Message = serde_json::from_str(&first_msg).unwrap();
     match parsed {
         Message::ClientState(cs) => {
-            assert_eq!(cs.state, Some(ClientSyncState::ExternalSource));
+            assert!(!cs.available);
             let player = cs.player.expect("expected player state");
             assert_eq!(player.volume, Some(23));
             assert_eq!(player.muted, Some(true));
-            assert_eq!(player.output_delay_ms, Some(250));
+            assert_eq!(player.output_delay_ms, 250);
         }
         other => panic!("expected ClientState, got {:?}", other),
     }
@@ -1133,12 +1133,12 @@ async fn test_enter_external_source_sends_external_source_state() {
         .unwrap();
 
     let initial = next_client_state(&mut rx).await;
-    assert_eq!(initial.state, Some(ClientSyncState::Synchronized));
+    assert!(initial.available);
 
     client.enter_external_source().await.unwrap();
 
     let state = next_client_state(&mut rx).await;
-    assert_eq!(state.state, Some(ClientSyncState::ExternalSource));
+    assert!(!state.available);
     assert!(state.player.is_none());
 }
 
@@ -1156,12 +1156,12 @@ async fn test_exit_external_source_sends_synchronized_state() {
         .unwrap();
 
     let initial = next_client_state(&mut rx).await;
-    assert_eq!(initial.state, Some(ClientSyncState::Synchronized));
+    assert!(initial.available);
 
     client.exit_external_source(None).await.unwrap();
 
     let state = next_client_state(&mut rx).await;
-    assert_eq!(state.state, Some(ClientSyncState::Synchronized));
+    assert!(state.available);
     assert!(
         state.player.is_none(),
         "opted-out exit must not fabricate player fields"
@@ -1184,7 +1184,7 @@ async fn test_exit_external_source_sends_full_player_state() {
     let _initial = next_client_state(&mut rx).await;
 
     client
-        .exit_external_source(Some(PlayerState {
+        .exit_external_source(Some(PlayerStateUpdate {
             volume: None,
             muted: None,
             output_delay_ms: Some(3),
@@ -1194,11 +1194,11 @@ async fn test_exit_external_source_sends_full_player_state() {
         .unwrap();
 
     let state = next_client_state(&mut rx).await;
-    assert_eq!(state.state, Some(ClientSyncState::Synchronized));
+    assert!(state.available);
     let player = state.player.expect("player state should be present");
     assert_eq!(player.volume, None);
     assert_eq!(player.muted, None);
-    assert_eq!(player.output_delay_ms, Some(3));
+    assert_eq!(player.output_delay_ms, 3);
 }
 
 // Macro to generate tests for simple controller commands (no parameters).
@@ -1881,7 +1881,7 @@ async fn test_client_waits_for_activation_and_clock_sync() {
                         replies >= STARTUP_REQUESTS,
                         "client/state arrived after only {replies} time replies"
                     );
-                    assert_eq!(state.state, Some(ClientSyncState::Synchronized));
+                    assert!(state.available);
                     break;
                 }
                 other => panic!("expected client/time or client/state, got {other:?}"),
@@ -2017,10 +2017,10 @@ async fn test_player_state_follows_player_activation() {
         .initial_player_state(PlayerState {
             volume: Some(40),
             muted: Some(false),
-            output_delay_ms: Some(0),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: None,
+            output_delay_ms: 0,
+            required_lead_time_ms: 500,
+            min_buffer_ms: 500,
+            supported_commands: Vec::new(),
             format: None,
         })
         .build()
