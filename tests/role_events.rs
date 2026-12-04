@@ -37,6 +37,19 @@ fn player_support() -> PlayerV1Support {
     }
 }
 
+fn command_capable_state() -> PlayerState {
+    PlayerState {
+        volume: Some(100),
+        muted: Some(false),
+        supported_commands: vec![
+            PlayerStateCommand::Volume,
+            PlayerStateCommand::Mute,
+            PlayerStateCommand::SetOutputDelay,
+        ],
+        ..Default::default()
+    }
+}
+
 #[derive(Clone, Default)]
 struct Events(Arc<Mutex<Vec<String>>>);
 
@@ -695,7 +708,7 @@ async fn artwork_and_visualizer_roles_stay_independent_without_player_stream() {
 
 #[tokio::test]
 async fn urgent_clear_volume_end_and_malformed_input_preserve_new_media() {
-    let f = fixture().await;
+    let f = fixture_with(Some(command_capable_state()), true).await;
     let split = f.client.split();
     let (output, mut effects) = RecordedOutput::new();
     let mut session = split.player.attach(output.clone());
@@ -822,7 +835,7 @@ async fn urgent_clear_volume_end_and_malformed_input_preserve_new_media() {
 
 #[tokio::test]
 async fn preparation_worker_blocked_before_decode_does_not_block_urgent_controls() {
-    let f = fixture().await;
+    let f = fixture_with(Some(command_capable_state()), true).await;
     let split = f.client.split();
     let (output, mut effects) = RecordedOutput::new();
     let mut session = split.player.attach(output.clone());
@@ -1086,7 +1099,10 @@ async fn reporter_waits_for_applied_output_and_preserves_initial_fields() {
         output_delay_ms: 7,
         required_lead_time_ms: 120,
         min_buffer_ms: 240,
-        supported_commands: vec![PlayerStateCommand::SetOutputDelay],
+        supported_commands: vec![
+            PlayerStateCommand::Volume,
+            PlayerStateCommand::SetOutputDelay,
+        ],
         format: None,
     };
     let mut f = fixture_with(Some(initial), true).await;
@@ -1133,7 +1149,10 @@ async fn reporter_waits_for_applied_output_and_preserves_initial_fields() {
     assert_eq!(player.min_buffer_ms, 240);
     assert_eq!(
         player.supported_commands,
-        vec![PlayerStateCommand::SetOutputDelay]
+        vec![
+            PlayerStateCommand::Volume,
+            PlayerStateCommand::SetOutputDelay
+        ]
     );
 }
 
@@ -1144,6 +1163,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
             volume: None,
             muted: None,
             output_delay_ms: 3,
+            supported_commands: vec![PlayerStateCommand::SetOutputDelay],
             ..Default::default()
         }),
         true,
@@ -1445,4 +1465,157 @@ async fn dropped_connection_guard_closes_session_and_rejects_held_work() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn server_command_outside_reported_capabilities_is_ignored() {
+    let mut f = fixture_with(
+        Some(PlayerState {
+            volume: Some(50),
+            supported_commands: vec![],
+            ..Default::default()
+        }),
+        true,
+    )
+    .await;
+    let split = f.client.split();
+    let session = split.player.attach(Events::default());
+    let mut controls = session.controls();
+    f.server_tx
+        .send(
+            serde_json::to_string(&Message::ServerCommand(ServerCommand {
+                player: Some(PlayerCommand {
+                    command: PlayerCommandType::Volume,
+                    volume: Some(42),
+                    mute: None,
+                    output_delay_ms: None,
+                }),
+            }))
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+    // Give the command time to be routed; controls must stay unchanged and
+    // no report may be emitted for a command we did not honor.
+    assert!(timeout(Duration::from_millis(200), controls.changed())
+        .await
+        .is_err());
+    assert_eq!(controls.borrow().volume, 50);
+    // Drain briefly; other traffic (e.g. client/time) is fine, but an
+    // ignored command must not produce a control-feedback client/state.
+    while let Ok(maybe) = timeout(Duration::from_millis(200), f.observed.recv()).await {
+        assert!(
+            !matches!(maybe, Some(Message::ClientState(_))),
+            "unsupported command must not produce a state report"
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_command_applies_once_capability_is_reported() {
+    let mut f = fixture_with(
+        Some(PlayerState {
+            volume: Some(50),
+            supported_commands: vec![],
+            ..Default::default()
+        }),
+        true,
+    )
+    .await;
+    let split = f.client.split();
+    let session = split.player.attach(Events::default());
+    let mut controls = session.controls();
+    split
+        .sender
+        .set_player_state(PlayerStateUpdate {
+            supported_commands: Some(vec![PlayerStateCommand::Volume]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // The capability takes effect only once the report has been written;
+    // observing it on the server means the client is already honoring it.
+    let state = next_state(&mut f.observed).await;
+    assert_eq!(
+        state.player.unwrap().supported_commands,
+        vec![PlayerStateCommand::Volume]
+    );
+    f.server_tx
+        .send(
+            serde_json::to_string(&Message::ServerCommand(ServerCommand {
+                player: Some(PlayerCommand {
+                    command: PlayerCommandType::Volume,
+                    volume: Some(42),
+                    mute: None,
+                    output_delay_ms: None,
+                }),
+            }))
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+    assert!(timeout(Duration::from_secs(5), controls.changed())
+        .await
+        .unwrap()
+        .is_ok());
+    assert_eq!(controls.borrow().volume, 42);
+}
+
+#[tokio::test]
+async fn unavailable_client_discards_audio_but_processes_stream_lifecycle() {
+    let mut f = fixture().await;
+    let split = f.client.split();
+    let mut session = split.player.attach(Events::default());
+    split.sender.enter_external_source().await.unwrap();
+    assert!(!next_state(&mut f.observed).await.available);
+    // The server now knows the client is unavailable; audio sent afterward
+    // must be discarded while the stream lifecycle keeps processing.
+    f.server_tx
+        .send(serde_json::to_string(&player_start("pcm")).unwrap().into())
+        .unwrap();
+    f.server_tx.send(audio(1, &[1, 2])).unwrap();
+    f.server_tx
+        .send(
+            serde_json::to_string(&Message::StreamClear(StreamClear {
+                server_transmitted: 1_000,
+                roles: Some(vec!["player".into()]),
+            }))
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+    f.server_tx.send(audio(2, &[3, 4])).unwrap();
+    f.server_tx
+        .send(
+            serde_json::to_string(&Message::StreamEnd(StreamEnd {
+                roles: Some(vec!["player".into()]),
+            }))
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap(),
+        Some(PlayerEvent::Start(_))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap(),
+        Some(PlayerEvent::Clear)
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap(),
+        Some(PlayerEvent::End)
+    ));
+    assert!(
+        timeout(Duration::from_millis(200), session.recv())
+            .await
+            .is_err(),
+        "audio received while unavailable must be discarded"
+    );
 }

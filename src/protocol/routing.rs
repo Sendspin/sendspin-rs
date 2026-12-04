@@ -3,16 +3,51 @@
 use crate::audio::player_api::{PlayerProducer, PlayerReceiver};
 use crate::audio::AppliedControls;
 use crate::protocol::client::BinaryFrame;
-use crate::protocol::messages::{Message, PlayerCommandType, ServerCommand};
+use crate::protocol::messages::{
+    ClientState, Message, PlayerCommandType, PlayerStateCommand, ServerCommand,
+};
 #[cfg(test)]
 use crate::protocol::messages::{StreamClear, StreamStart};
 use crate::role_core::ProducerError;
 use crate::roles::{ArtworkProducer, ArtworkReceiver, VisualizerProducer, VisualizerReceiver};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
 const ROLE_PLAYER: &str = "player";
 const ROLE_ARTWORK: &str = "artwork";
 const ROLE_VISUALIZER: &str = "visualizer";
+
+/// The client state the server is known to have received.
+///
+/// Updated only after a `client/state` has been written to the wire, so a
+/// capability change takes effect exactly once the server could act on it:
+/// widening before the report is meaningless (the server cannot know), and
+/// a command sent before a removal report reached the server stays legal.
+#[derive(Debug, Default)]
+pub(crate) struct ReportedState {
+    /// Latest reported availability; restrictive (`false`) until the initial
+    /// `client/state` has been written.
+    pub available: bool,
+    /// Latest reported player command capabilities; empty until a player
+    /// object has been written.
+    pub supported_commands: Vec<PlayerStateCommand>,
+}
+
+impl ReportedState {
+    /// Fold a successfully written `client/state` into the tracker. The
+    /// caller passes the message as sent (after inactive-role stripping).
+    pub fn note_written(&mut self, state: &ClientState) {
+        self.available = state.available;
+        if let Some(player) = &state.player {
+            self.supported_commands
+                .clone_from(&player.supported_commands);
+        }
+    }
+}
+
+/// Shared handle to the latest wire-confirmed client state.
+pub(crate) type Reported = Arc<Mutex<ReportedState>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -47,6 +82,7 @@ pub(crate) struct ReceiveSinks {
     artwork: ArtworkProducer,
     visualizer: VisualizerProducer,
     messages: UnboundedSender<Message>,
+    reported: Reported,
     player_open: bool,
     artwork_open: bool,
     visualizer_open: bool,
@@ -56,6 +92,7 @@ pub(crate) struct ReceiveSinks {
 impl ReceiveSinks {
     pub(crate) fn channel(
         initial_controls: AppliedControls,
+        reported: Reported,
     ) -> (
         Self,
         PlayerReceiver,
@@ -73,6 +110,7 @@ impl ReceiveSinks {
                 artwork: artwork_producer,
                 visualizer: visualizer_producer,
                 messages,
+                reported,
                 player_open: true,
                 artwork_open: true,
                 visualizer_open: true,
@@ -100,6 +138,13 @@ impl ReceiveSinks {
     pub(crate) fn dispatch_binary(&mut self, frame: BinaryFrame) {
         match frame {
             BinaryFrame::Audio(chunk) if self.player_open => {
+                // An unavailable client discards audio but keeps processing
+                // the stream lifecycle; chunks may have been sent before the
+                // server received the availability update.
+                if !self.reported.lock().available {
+                    log::trace!("discarding player audio while unavailable");
+                    return;
+                }
                 if let Err(error) = self.player.audio(chunk) {
                     Self::producer_error(error, "Player", &mut self.player_open);
                 }
@@ -216,7 +261,25 @@ impl ReceiveSinks {
                     PlayerCommandType::SetOutputDelay if player.output_delay_ms.is_some() => true,
                     _ => false,
                 };
-                if valid {
+                let required = match player.command {
+                    PlayerCommandType::Volume => Some(PlayerStateCommand::Volume),
+                    PlayerCommandType::Mute => Some(PlayerStateCommand::Mute),
+                    PlayerCommandType::SetOutputDelay => Some(PlayerStateCommand::SetOutputDelay),
+                    PlayerCommandType::Unknown => None,
+                };
+                // Commands absent from the latest reported supported_commands
+                // are ignored rather than applied or forwarded.
+                let capable = valid
+                    && required.is_some_and(|required| {
+                        self.reported.lock().supported_commands.contains(&required)
+                    });
+                if valid && !capable {
+                    log::debug!(
+                        "ignoring player command {:?}: not in the reported supported_commands",
+                        player.command
+                    );
+                }
+                if capable {
                     match player.command {
                         PlayerCommandType::Volume => self.player.set_volume(player.volume.unwrap()),
                         PlayerCommandType::Mute => self.player.set_mute(player.mute.unwrap()),
@@ -225,7 +288,7 @@ impl ReceiveSinks {
                             .set_static_delay(player.output_delay_ms.unwrap()),
                         _ => unreachable!(),
                     }
-                } else {
+                } else if !valid {
                     self.forward_message(Message::ServerCommand(ServerCommand {
                         player: Some(player),
                     }));
@@ -244,8 +307,8 @@ mod tests {
     use crate::audio::{AudioBuffer, OutputError, PlayerOutput};
     use crate::protocol::client::{ArtworkChunk, AudioChunk, VisualizerChunk};
     use crate::protocol::messages::{
-        PlayerCommand, StreamArtworkChannelConfig, StreamArtworkConfig, StreamPlayerConfig,
-        StreamVisualizerConfig,
+        PlayerCommand, StreamArtworkChannelConfig, StreamArtworkConfig, StreamEnd,
+        StreamPlayerConfig, StreamVisualizerConfig,
     };
     use crate::roles::{ArtworkOutput, VisualizerOutput};
     use futures_util::FutureExt;
@@ -328,6 +391,24 @@ mod tests {
             static_delay_ms: 0,
         }
     }
+    fn reported(available: bool, commands: Vec<PlayerStateCommand>) -> Reported {
+        Arc::new(Mutex::new(ReportedState {
+            available,
+            supported_commands: commands,
+        }))
+    }
+    /// Available with every command capability, matching what the existing
+    /// command/audio tests assumed before capability gating existed.
+    fn reported_capable() -> Reported {
+        reported(
+            true,
+            vec![
+                PlayerStateCommand::Volume,
+                PlayerStateCommand::Mute,
+                PlayerStateCommand::SetOutputDelay,
+            ],
+        )
+    }
     fn audio(timestamp: i64, data: &[u8]) -> AudioChunk {
         AudioChunk {
             timestamp,
@@ -378,7 +459,7 @@ mod tests {
 
     #[tokio::test]
     async fn receive_sinks_preserve_encoded_audio_and_config_fifo() {
-        let (mut sinks, receiver, _, _, _) = ReceiveSinks::channel(controls());
+        let (mut sinks, receiver, _, _, _) = ReceiveSinks::channel(controls(), reported_capable());
         let mut session = receiver.attach(FakePlayer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
             server_transmitted: 1_000,
@@ -406,7 +487,8 @@ mod tests {
 
     #[tokio::test]
     async fn receive_sinks_clear_is_urgent_and_valid_command_is_not_forwarded() {
-        let (mut sinks, receiver, _, _, mut messages) = ReceiveSinks::channel(controls());
+        let (mut sinks, receiver, _, _, mut messages) =
+            ReceiveSinks::channel(controls(), reported_capable());
         let mut session = receiver.attach(FakePlayer);
         sinks.dispatch_binary(BinaryFrame::Audio(audio(1, &[9])));
         sinks.dispatch_message(Message::StreamClear(StreamClear {
@@ -434,7 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn receive_sinks_keep_stream_audio_across_release_and_reinstall() {
-        let (mut sinks, receiver, _, _, _) = ReceiveSinks::channel(controls());
+        let (mut sinks, receiver, _, _, _) = ReceiveSinks::channel(controls(), reported_capable());
         let mut session = receiver.attach_empty::<crate::audio::PlaybackControl>();
         let format = crate::audio::AudioFormat {
             codec: crate::audio::Codec::Pcm,
@@ -480,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn receive_sinks_keep_artwork_and_visualizer_independent() {
         let (mut sinks, _, artwork_receiver, visualizer_receiver, _) =
-            ReceiveSinks::channel(controls());
+            ReceiveSinks::channel(controls(), reported_capable());
         let mut artwork_session = artwork_receiver.attach(FakeArtwork);
         let mut visualizer_session = visualizer_receiver.attach(FakeVisualizer);
         sinks.dispatch_message(Message::StreamStart(StreamStart {
@@ -513,7 +595,7 @@ mod tests {
     #[tokio::test]
     async fn receive_sinks_disables_only_failed_artwork_role() {
         let (mut sinks, player_receiver, artwork_receiver, visualizer_receiver, mut messages) =
-            ReceiveSinks::channel(controls());
+            ReceiveSinks::channel(controls(), reported_capable());
         let mut player = player_receiver.attach(FakePlayer);
         let mut artwork = artwork_receiver.attach(FailingArtwork);
         let mut visualizer = visualizer_receiver.attach(FakeVisualizer);
@@ -589,7 +671,7 @@ mod tests {
     #[tokio::test]
     async fn receive_sinks_disables_only_failed_visualizer_role() {
         let (mut sinks, player_receiver, artwork_receiver, visualizer_receiver, mut messages) =
-            ReceiveSinks::channel(controls());
+            ReceiveSinks::channel(controls(), reported_capable());
         let mut player = player_receiver.attach(FakePlayer);
         let mut artwork = artwork_receiver.attach(FakeArtwork);
         let mut visualizer = visualizer_receiver.attach(FailingVisualizer);
@@ -664,7 +746,8 @@ mod tests {
 
     #[tokio::test]
     async fn receive_sinks_forward_fallback_messages_once() {
-        let (mut sinks, _, _, _, mut messages) = ReceiveSinks::channel(controls());
+        let (mut sinks, _, _, _, mut messages) =
+            ReceiveSinks::channel(controls(), reported_capable());
         let message = Message::ServerCommand(ServerCommand { player: None });
         sinks.dispatch_message(message);
         assert!(matches!(
@@ -676,7 +759,8 @@ mod tests {
 
     #[tokio::test]
     async fn receive_sinks_player_backlog_does_not_block_boundaries_controls_or_fallback() {
-        let (mut sinks, receiver, _, _, mut messages) = ReceiveSinks::channel(controls());
+        let (mut sinks, receiver, _, _, mut messages) =
+            ReceiveSinks::channel(controls(), reported_capable());
         let mut session = receiver.attach(FakePlayer);
         let mut controls_rx = session.controls();
         for timestamp in 0..65 {
@@ -716,7 +800,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_artwork_does_not_suppress_player_or_visualizer_start() {
         let (mut sinks, player_receiver, artwork_receiver, visualizer_receiver, _) =
-            ReceiveSinks::channel(controls());
+            ReceiveSinks::channel(controls(), reported_capable());
         drop(artwork_receiver);
         let mut player = player_receiver.attach(FakePlayer);
         let mut visualizer = visualizer_receiver.attach(FakeVisualizer);
@@ -738,7 +822,8 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_messages_do_not_suppress_player_audio() {
-        let (mut sinks, player_receiver, _, _, messages) = ReceiveSinks::channel(controls());
+        let (mut sinks, player_receiver, _, _, messages) =
+            ReceiveSinks::channel(controls(), reported_capable());
         drop(messages);
         let mut player = player_receiver.attach(FakePlayer);
         sinks.dispatch_message(Message::ServerState(
@@ -759,7 +844,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_player_does_not_suppress_artwork_or_visualizer() {
         let (mut sinks, player_receiver, artwork_receiver, visualizer_receiver, _) =
-            ReceiveSinks::channel(controls());
+            ReceiveSinks::channel(controls(), reported_capable());
         drop(player_receiver);
         let mut artwork_session = artwork_receiver.attach(FakeArtwork);
         let mut visualizer_session = visualizer_receiver.attach(FakeVisualizer);
@@ -805,5 +890,126 @@ mod tests {
             vec![Role::Player]
         );
         assert!(role_targets(Some(&[])).is_empty());
+    }
+
+    fn volume_command(volume: u8) -> Message {
+        Message::ServerCommand(ServerCommand {
+            player: Some(PlayerCommand {
+                command: PlayerCommandType::Volume,
+                volume: Some(volume),
+                mute: None,
+                output_delay_ms: None,
+            }),
+        })
+    }
+
+    #[tokio::test]
+    async fn unsupported_player_command_is_ignored_not_applied_or_forwarded() {
+        let (mut sinks, receiver, _, _, mut messages) =
+            ReceiveSinks::channel(controls(), reported(true, vec![]));
+        let session = receiver.attach(FakePlayer);
+        let controls_rx = session.controls();
+        sinks.dispatch_message(volume_command(80));
+        assert_eq!(
+            controls_rx.borrow().volume,
+            50,
+            "unsupported command must not change controls"
+        );
+        assert!(
+            messages.try_recv().is_err(),
+            "unsupported command is ignored, not forwarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_capability_follows_the_latest_reported_state() {
+        let reported = reported(true, vec![PlayerStateCommand::Volume]);
+        let (mut sinks, receiver, _, _, _) =
+            ReceiveSinks::channel(controls(), Arc::clone(&reported));
+        let session = receiver.attach(FakePlayer);
+        let mut controls_rx = session.controls();
+        sinks.dispatch_message(volume_command(80));
+        controls_rx.changed().await.unwrap();
+        assert_eq!(controls_rx.borrow().volume, 80);
+
+        // Removing the capability stops honoring the command immediately.
+        reported.lock().supported_commands = vec![];
+        sinks.dispatch_message(volume_command(60));
+        assert_eq!(controls_rx.borrow().volume, 80);
+
+        // Re-adding it honors the command again.
+        reported.lock().supported_commands = vec![PlayerStateCommand::Volume];
+        sinks.dispatch_message(volume_command(60));
+        controls_rx.changed().await.unwrap();
+        assert_eq!(controls_rx.borrow().volume, 60);
+    }
+
+    #[tokio::test]
+    async fn unavailable_client_discards_audio_but_processes_stream_lifecycle() {
+        let (mut sinks, receiver, _, _, _) =
+            ReceiveSinks::channel(controls(), reported(false, vec![]));
+        let mut session = receiver.attach(FakePlayer);
+        sinks.dispatch_message(Message::StreamStart(StreamStart {
+            server_transmitted: 1_000,
+            player: Some(session_player_config("pcm")),
+            artwork: None,
+            visualizer: None,
+        }));
+        sinks.dispatch_binary(BinaryFrame::Audio(audio(1, &[1, 2])));
+        sinks.dispatch_message(Message::StreamClear(StreamClear {
+            server_transmitted: 1_000,
+            roles: Some(vec!["player".into()]),
+        }));
+        sinks.dispatch_binary(BinaryFrame::Audio(audio(2, &[3, 4])));
+        sinks.dispatch_message(Message::StreamEnd(StreamEnd {
+            roles: Some(vec!["player".into()]),
+        }));
+        assert!(matches!(
+            session.recv().await,
+            Some(crate::audio::PlayerEvent::Start(_))
+        ));
+        assert!(
+            matches!(session.recv().await, Some(crate::audio::PlayerEvent::Clear)),
+            "stream/clear must be processed while unavailable"
+        );
+        assert!(
+            matches!(session.recv().await, Some(crate::audio::PlayerEvent::End)),
+            "stream/end must be processed while unavailable"
+        );
+        assert!(
+            session.recv().now_or_never().is_none(),
+            "audio received while unavailable must be discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_state_note_written_tracks_availability_and_capabilities() {
+        let reported = reported(true, vec![]);
+        let mut state = ClientState {
+            available: false,
+            player: None,
+            artwork: None,
+        };
+        reported.lock().note_written(&state);
+        assert!(!reported.lock().available);
+        assert!(reported.lock().supported_commands.is_empty());
+
+        // A message without a player object leaves capabilities unchanged.
+        reported.lock().supported_commands = vec![PlayerStateCommand::Volume];
+        reported.lock().note_written(&state);
+        assert_eq!(
+            reported.lock().supported_commands,
+            vec![PlayerStateCommand::Volume]
+        );
+
+        state.player = Some(crate::protocol::messages::PlayerState {
+            supported_commands: vec![PlayerStateCommand::Mute],
+            ..Default::default()
+        });
+        reported.lock().note_written(&state);
+        assert_eq!(
+            reported.lock().supported_commands,
+            vec![PlayerStateCommand::Mute]
+        );
     }
 }

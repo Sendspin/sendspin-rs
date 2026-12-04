@@ -8,10 +8,10 @@ use sendspin::protocol::messages::{
     ArtworkChannel, ArtworkChannelState, ArtworkClientState, ArtworkFormatRequest, ArtworkSource,
     ArtworkStateFormat, ArtworkV1Support, AudioFormatSpec, ClientCommand, ClientState,
     ClientSyncState, ControllerCommandType, GoodbyeReason, ImageFormat, Message, PlayerCommand,
-    PlayerCommandType, PlayerFormatRequest, PlayerState, PlayerStateUpdate, PlayerV1Support,
-    RepeatMode, ServerActivate, ServerCommand, ServerTime, StreamArtworkChannelConfig,
-    StreamArtworkConfig, StreamClear, StreamEnd, StreamPlayerConfig, StreamRequestFormat,
-    StreamStart, VisualizerDataType, VisualizerFormatRequest,
+    PlayerCommandType, PlayerFormatRequest, PlayerState, PlayerStateCommand, PlayerStateUpdate,
+    PlayerV1Support, RepeatMode, ServerActivate, ServerCommand, ServerTime,
+    StreamArtworkChannelConfig, StreamArtworkConfig, StreamClear, StreamEnd, StreamPlayerConfig,
+    StreamRequestFormat, StreamStart, VisualizerDataType, VisualizerFormatRequest,
 };
 use sendspin::roles::{ArtworkEvent, ArtworkOutput, VisualizerEvent, VisualizerOutput};
 use sendspin::{MemoryStore, ProtocolClientBuilder};
@@ -1571,6 +1571,7 @@ async fn test_public_websocket_clear_commands_and_fallback() {
         })
         .initial_player_state(PlayerState {
             volume: Some(100),
+            supported_commands: vec![PlayerStateCommand::Volume],
             ..PlayerState::default()
         })
         .build()

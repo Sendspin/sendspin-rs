@@ -57,6 +57,7 @@ async fn writer_task<S>(
     mut rx: UnboundedReceiver<WriteCommand>,
     mut encryptor: Encryptor,
     activation: watch::Receiver<ServerActivate>,
+    reported: crate::protocol::routing::Reported,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -98,6 +99,13 @@ async fn writer_task<S>(
                     continue;
                 };
                 let result = noise::send_encrypted(&mut sink, &mut encryptor, &msg).await;
+                // Only a state that reached the wire may govern which server
+                // commands are honored; failed or unsent reports change nothing.
+                if result.is_ok() {
+                    if let Message::ClientState(state) = &msg {
+                        reported.lock().note_written(state);
+                    }
+                }
                 let failed = result.is_err();
                 // Ignore SendError: the caller may have dropped its receiver.
                 let _ = ack.send(result);
@@ -1234,8 +1242,12 @@ impl ProtocolClient {
                 .unwrap_or(0),
         }
         .normalized();
+        let reported: crate::protocol::routing::Reported = Default::default();
         let (sinks, player, artwork, visualizer, message_rx) =
-            crate::protocol::routing::ReceiveSinks::channel(initial_controls);
+            crate::protocol::routing::ReceiveSinks::channel(
+                initial_controls,
+                Arc::clone(&reported),
+            );
         let controls = player.controls();
         let (report_tx, report_rx) = unbounded_channel();
         let clock_sync = Arc::new(Mutex::new(ClockSync::new(Arc::clone(&clock))));
@@ -1249,8 +1261,13 @@ impl ProtocolClient {
             retained_state: Arc::new(Mutex::new(initial_state.clone())),
         };
 
-        let writer_handle =
-            tokio::spawn(writer_task(write, out_rx, encryptor, activation_rx.clone()));
+        let writer_handle = tokio::spawn(writer_task(
+            write,
+            out_rx,
+            encryptor,
+            activation_rx.clone(),
+            reported,
+        ));
         let (synced_tx, synced_rx) = oneshot::channel();
         let (time_reply_tx, time_reply_rx) = unbounded_channel();
         let router = Router {
@@ -1693,11 +1710,14 @@ mod tests {
         let client = WebSocketStream::from_raw_socket(right, Role::Client, None).await;
         let (_, read) = client.split();
         let (sinks, player, artwork, visualizer, messages) =
-            crate::protocol::routing::ReceiveSinks::channel(AppliedControls {
-                volume: 100,
-                muted: false,
-                static_delay_ms: 0,
-            });
+            crate::protocol::routing::ReceiveSinks::channel(
+                AppliedControls {
+                    volume: 100,
+                    muted: false,
+                    static_delay_ms: 0,
+                },
+                Default::default(),
+            );
         drop(player);
         drop(artwork);
         drop(visualizer);
