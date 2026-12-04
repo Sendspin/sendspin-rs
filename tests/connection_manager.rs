@@ -189,6 +189,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .unwrap();
     let mut frame_a = vec![binary_types::PLAYER_AUDIO];
     frame_a.extend_from_slice(&11i64.to_be_bytes());
+    frame_a.extend_from_slice(&500u32.to_be_bytes());
     frame_a.extend_from_slice(&[0, 1, 0, 2]);
     peer_a
         .writer
@@ -272,6 +273,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .unwrap();
     let mut frame_b = vec![binary_types::PLAYER_AUDIO];
     frame_b.extend_from_slice(&22i64.to_be_bytes());
+    frame_b.extend_from_slice(&500u32.to_be_bytes());
     frame_b.extend_from_slice(&[3, 4, 5, 6]);
     peer_b
         .writer

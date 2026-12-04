@@ -109,6 +109,7 @@ fn test_audio_chunk_parsing() {
     let frame: Vec<u8> = vec![
         0x04, // Type: player audio
         0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x42, 0x40, // Timestamp: 1000000
+        0x00, 0x00, 0x01, 0xF4, // send_ahead: 500
         0xDE, 0xAD, 0xBE, 0xEF, // Audio data
     ];
 
@@ -147,10 +148,11 @@ fn test_audio_chunk_boundary_8_bytes() {
 
 #[test]
 fn test_audio_chunk_minimum_valid() {
-    // Exactly 9 bytes - minimum valid frame (no data)
+    // Exactly 13 bytes - minimum valid frame (no data)
     let frame: Vec<u8> = vec![
         0x04, // Type
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // Timestamp: 1
+        0x00, 0x00, 0x00, 0x00, // send_ahead: 0 (saturated)
     ];
     let chunk = AudioChunk::from_bytes(&frame).unwrap();
     assert_eq!(chunk.timestamp, 1);
@@ -162,6 +164,7 @@ fn test_audio_chunk_negative_timestamp() {
     let frame: Vec<u8> = vec![
         0x04, // Type
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // Timestamp: -1
+        0x00, 0x00, 0x01, 0xF4, // send_ahead: 500
         0x00, // Data
     ];
     let chunk = AudioChunk::from_bytes(&frame).unwrap();
@@ -317,7 +320,9 @@ fn test_visualizer_chunk_too_short() {
 fn test_binary_frame_audio() {
     let frame: Vec<u8> = vec![
         0x04, // Audio
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xAB, 0xCD,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // Timestamp: 1
+        0x00, 0x00, 0x01, 0xF4, // send_ahead: 500
+        0xAB, 0xCD,
     ];
 
     match BinaryFrame::from_bytes(&frame).unwrap() {
@@ -381,4 +386,33 @@ fn test_binary_frame_empty() {
     let frame: Vec<u8> = vec![];
     let result = BinaryFrame::from_bytes(&frame);
     assert!(result.is_err());
+}
+
+#[test]
+fn rc1_send_ahead_saturated_values_are_not_delay_samples() {
+    for send_ahead in [0_u32, u32::MAX] {
+        let mut frame = vec![binary_types::PLAYER_AUDIO];
+        frame.extend_from_slice(&1_000_i64.to_be_bytes());
+        frame.extend_from_slice(&send_ahead.to_be_bytes());
+        frame.extend_from_slice(&[0x11]);
+
+        let BinaryFrame::Audio(chunk) = BinaryFrame::from_bytes(&frame).unwrap() else {
+            panic!("expected an audio frame");
+        };
+        assert_eq!(chunk.send_ahead, send_ahead);
+        assert_eq!(
+            chunk.delay_sample(),
+            None,
+            "saturated send_ahead {send_ahead} must not be a delay sample"
+        );
+    }
+
+    let mut frame = vec![binary_types::PLAYER_AUDIO];
+    frame.extend_from_slice(&1_000_i64.to_be_bytes());
+    frame.extend_from_slice(&750u32.to_be_bytes());
+    frame.extend_from_slice(&[0x11]);
+    let BinaryFrame::Audio(chunk) = BinaryFrame::from_bytes(&frame).unwrap() else {
+        panic!("expected an audio frame");
+    };
+    assert_eq!(chunk.delay_sample(), Some(750));
 }

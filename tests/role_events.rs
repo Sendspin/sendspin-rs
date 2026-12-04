@@ -340,6 +340,7 @@ fn player_start(codec: &str) -> Message {
 fn audio(timestamp: i64, data: &[u8]) -> WsMessage {
     let mut frame = vec![binary_types::PLAYER_AUDIO];
     frame.extend_from_slice(&timestamp.to_be_bytes());
+    frame.extend_from_slice(&500u32.to_be_bytes());
     frame.extend_from_slice(data);
     WsMessage::Binary(frame.into())
 }
@@ -731,9 +732,7 @@ async fn urgent_clear_volume_end_and_malformed_input_preserve_new_media() {
         other => panic!("expected held pre-boundary audio, got {other:?}"),
     };
     f.server_tx
-        .send(WsMessage::Binary(
-            vec![binary_types::PLAYER_AUDIO, 1, 2].into(),
-        ))
+        .send(WsMessage::Binary(vec![0x7F, 1, 2].into()))
         .unwrap();
     f.server_tx
         .send(
@@ -1618,4 +1617,28 @@ async fn unavailable_client_discards_audio_but_processes_stream_lifecycle() {
             .is_err(),
         "audio received while unavailable must be discarded"
     );
+}
+
+#[tokio::test]
+async fn short_audio_frame_closes_the_connection() {
+    let f = fixture().await;
+    let split = f.client.split();
+    let mut session = split.player.attach(Events::default());
+    f.server_tx
+        .send(serde_json::to_string(&player_start("pcm")).unwrap().into())
+        .unwrap();
+    // A recognized player-audio frame shorter than the 13-byte header is a
+    // protocol error: the spec requires the client to close the connection.
+    f.server_tx
+        .send(WsMessage::Binary(
+            vec![binary_types::PLAYER_AUDIO, 1, 2].into(),
+        ))
+        .unwrap();
+    // Pending events may be dropped with the connection; what matters is
+    // that the session terminates rather than processing further frames.
+    timeout(Duration::from_secs(5), async {
+        while session.recv().await.is_some() {}
+    })
+    .await
+    .expect("session must end after the fatal frame");
 }

@@ -412,6 +412,7 @@ mod tests {
     fn audio(timestamp: i64, data: &[u8]) -> AudioChunk {
         AudioChunk {
             timestamp,
+            send_ahead: 500,
             data: Arc::from(data),
         }
     }

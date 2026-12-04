@@ -298,6 +298,12 @@ pub struct PlayerV1Support {
     /// Buffer capacity in chunks
     pub buffer_capacity: u32,
     /// List of supported playback commands
+    ///
+    /// Never serialized: RC1 moved command advertisement to `client/state`,
+    /// and strict servers reject a hello that still declares it. The field
+    /// remains for builder validation (what the application intends to
+    /// advertise via state) and for parsing legacy peer hellos.
+    #[serde(default, skip_serializing)]
     pub supported_commands: Vec<String>,
 }
 

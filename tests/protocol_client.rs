@@ -1437,6 +1437,10 @@ async fn test_message_router_forwards_binary_audio() {
         0x00,
         0x00,
         0x2A,
+        0x00,
+        0x00,
+        0x01,
+        0xF4, // send_ahead: 500
         0xDE,
         0xAD,
     ];

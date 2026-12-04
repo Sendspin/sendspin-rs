@@ -1003,6 +1003,7 @@ mod tests {
     fn chunk() -> AudioChunk {
         AudioChunk {
             timestamp: 123,
+            send_ahead: 500,
             data: Arc::from([0x01, 0x02, 0x03].as_slice()),
         }
     }

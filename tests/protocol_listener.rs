@@ -164,6 +164,7 @@ async fn test_listen_role_session_delivers_player_events() {
         .unwrap();
     let mut frame = vec![binary_types::PLAYER_AUDIO];
     frame.extend_from_slice(&77i64.to_be_bytes());
+    frame.extend_from_slice(&500u32.to_be_bytes());
     frame.extend_from_slice(&[0, 0x10, 0, 0xf0]);
     peer.writer.send(WsMessage::Binary(frame.into())).unwrap();
     match timeout(Duration::from_secs(5), session.recv())

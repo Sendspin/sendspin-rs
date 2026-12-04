@@ -747,6 +747,12 @@ pub mod binary_types {
 pub struct AudioChunk {
     /// Server timestamp in microseconds
     pub timestamp: i64,
+    /// Microseconds from the server's transmission of this chunk to
+    /// `timestamp`. Saturates: `0` means the server sent at or after
+    /// `timestamp`, `u32::MAX` means the lead overflowed the field — use
+    /// [`Self::delay_sample`] instead of reading this raw for delay
+    /// measurement. `send_ahead` never affects playback timing.
+    pub send_ahead: u32,
     /// Raw audio data bytes
     pub data: Arc<[u8]>,
 }
@@ -754,9 +760,9 @@ pub struct AudioChunk {
 impl AudioChunk {
     /// Parse from WebSocket binary frame (type 4 = player audio)
     pub fn from_bytes(frame: &[u8]) -> Result<Self, Error> {
-        if frame.len() < 9 {
+        if frame.len() < 13 {
             return Err(Error::Protocol(format!(
-                "Audio chunk too short: got {} bytes, need at least 9",
+                "Audio chunk too short: got {} bytes, need at least 13",
                 frame.len()
             )));
         }
@@ -773,10 +779,26 @@ impl AudioChunk {
         let timestamp = i64::from_be_bytes([
             frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7], frame[8],
         ]);
+        let send_ahead = u32::from_be_bytes([frame[9], frame[10], frame[11], frame[12]]);
 
-        let data = Arc::from(&frame[9..]);
+        let data = Arc::from(&frame[13..]);
 
-        Ok(Self { timestamp, data })
+        Ok(Self {
+            timestamp,
+            send_ahead,
+            data,
+        })
+    }
+
+    /// The measured send-ahead lead for arrival-delay sampling, or `None`
+    /// when the field saturated. Per spec, `0` (sent at or after
+    /// `timestamp`) and `u32::MAX` (lead overflow) both report that no lead
+    /// was measured and MUST NOT be used as delay samples.
+    pub fn delay_sample(&self) -> Option<u32> {
+        match self.send_ahead {
+            0 | u32::MAX => None,
+            lead => Some(lead),
+        }
     }
 }
 
@@ -1543,6 +1565,15 @@ impl Router {
                     log::warn!("Received unknown binary type: {}", type_id);
                 }
                 Err(e) => {
+                    // A recognized-type frame shorter than its header is a
+                    // protocol error the spec requires closing on (player
+                    // audio below 13 bytes). Artwork/visualizer failures
+                    // stay non-fatal.
+                    if plaintext[0] == binary_types::PLAYER_AUDIO {
+                        log::warn!("Closing the connection on malformed audio frame: {}", e);
+                        self.sender.close();
+                        break;
+                    }
                     log::warn!("Failed to parse binary frame: {}", e);
                 }
             }
@@ -1757,6 +1788,7 @@ mod tests {
         let mut router = tokio::spawn(router.run(read));
 
         let mut audio = 42_i64.to_be_bytes().to_vec();
+        audio.extend_from_slice(&500_u32.to_be_bytes());
         audio.extend_from_slice(&[0, 0x10, 0, 0xf0]);
         let mut frames = encryptor
             .seal_json(&Message::StreamStart(StreamStart {
