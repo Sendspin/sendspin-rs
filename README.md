@@ -1,8 +1,11 @@
 # sendspin-rs
 =======
 
-> [!WARNING]  
-> THIS IS A WIP. Please help!
+> [!WARNING]
+> THIS IS A WORK IN PROGRESS.
+>
+> Want to help? The main priority is reaching RC1 compatibility
+> See [Sendspin/backlog#76](https://github.com/Sendspin/backlog/issues/76) for the current state of the work and where help is needed.
 
 Hyper-efficient Rust implementation of the [Sendspin Protocol](https://github.com/Sendspin/spec) for synchronized multi-room audio streaming.
 
