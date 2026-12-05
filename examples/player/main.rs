@@ -14,6 +14,34 @@ use std::error::Error;
 
 type SharedClock = std::sync::Arc<parking_lot::Mutex<ClockSync>>;
 
+/// Player controls the application owns across restarts.
+///
+/// The spec requires clients to persist `output_delay_ms` across reboots
+/// and reconnects, and recommends persisting volume/mute. These live in the
+/// application's own `controls.json`, not the library's persistence store —
+/// that store only keeps the identity key that gives the client its
+/// `client_id`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedControls {
+    output_delay_ms: u16,
+    volume: u8,
+    muted: bool,
+}
+
+impl PersistedControls {
+    fn load(dir: &std::path::Path) -> Self {
+        std::fs::read_to_string(dir.join("controls.json"))
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let json = serde_json::to_string(self).map_err(std::io::Error::other)?;
+        std::fs::write(dir.join("controls.json"), json)
+    }
+}
+
 fn install_output(
     session: &mut PlayerSession,
     format: &AudioFormat,
@@ -120,8 +148,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let data_dir = std::env::args()
         .nth(3)
         .unwrap_or_else(|| "sendspin-player-data".into());
+    let data_dir = std::path::PathBuf::from(data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+    let controls = PersistedControls::load(&data_dir);
     let client = ProtocolClientBuilder::builder()
-        .persistence(std::sync::Arc::new(FileStore::new(data_dir)))
+        .persistence(std::sync::Arc::new(FileStore::new(&data_dir)))
         .unpaired_access(true)
         .name(name)
         .player_v1_support(PlayerV1Support {
@@ -161,9 +192,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             supported_commands: vec!["volume".into(), "mute".into()],
         })
         .initial_player_state(PlayerState {
-            volume: Some(100),
-            muted: Some(false),
-            output_delay_ms: 0,
+            volume: Some(controls.volume),
+            muted: Some(controls.muted),
+            output_delay_ms: controls.output_delay_ms,
             required_lead_time_ms: 500,
             min_buffer_ms: 500,
             supported_commands: vec![PlayerStateCommand::SetOutputDelay],
@@ -177,8 +208,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
     drop(conn.visualizer);
     drop(conn.messages);
     let mut session: PlayerSession = conn.player.attach_empty();
+    // Persist every applied control change, including set_output_delay
+    // commands arriving from the server.
+    let persistence = {
+        let dir = data_dir.clone();
+        let mut watch = session.controls();
+        tokio::spawn(async move {
+            while watch.changed().await.is_ok() {
+                let controls = watch.borrow().clone();
+                let _ = PersistedControls {
+                    output_delay_ms: controls.output_delay_ms,
+                    volume: controls.volume,
+                    muted: controls.muted,
+                }
+                .save(&dir)
+                .map_err(|error| log::warn!("Could not persist controls: {error}"));
+            }
+        })
+    };
     let mut output = None;
     let result = receive_audio(&mut session, conn.clock_sync.clone(), &mut output).await;
+    persistence.abort();
     session.shutdown().await;
     drop(output);
     drop(conn.guard);

@@ -1280,7 +1280,7 @@ impl ProtocolClient {
                 .as_ref()
                 .and_then(|p| p.muted)
                 .unwrap_or(false),
-            static_delay_ms: initial_state
+            output_delay_ms: initial_state
                 .player
                 .as_ref()
                 .map(|p| p.output_delay_ms)
@@ -1772,7 +1772,7 @@ mod tests {
                 AppliedControls {
                     volume: 100,
                     muted: false,
-                    static_delay_ms: 0,
+                    output_delay_ms: 0,
                 },
                 Default::default(),
             );
@@ -1805,7 +1805,7 @@ mod tests {
                 controls: watch::channel(AppliedControls {
                     volume: 100,
                     muted: false,
-                    static_delay_ms: 0,
+                    output_delay_ms: 0,
                 })
                 .1,
                 stream_state,
@@ -1885,7 +1885,7 @@ mod tests {
             controls: watch::channel(AppliedControls {
                 volume: 100,
                 muted: false,
-                static_delay_ms: 0,
+                output_delay_ms: 0,
             })
             .1,
             stream_state: Arc::new(StreamState::default()),

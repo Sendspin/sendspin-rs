@@ -37,8 +37,8 @@ pub trait PlayerOutput: Send + 'static {
     fn set_volume(&self, volume: u8) -> Result<(), OutputError>;
     /// Applies mute state.
     fn set_mute(&self, muted: bool) -> Result<(), OutputError>;
-    /// Applies clamped static delay.
-    fn set_static_delay(&self, delay_ms: u16) -> Result<(), OutputError>;
+    /// Applies clamped output delay.
+    fn set_output_delay(&self, delay_ms: u16) -> Result<(), OutputError>;
 }
 
 #[derive(Clone)]
@@ -56,8 +56,8 @@ impl<O: PlayerOutput> OutputAdapter for OutputAdapterHandle<O> {
     fn set_mute(&mut self, value: bool) -> Result<(), OutputError> {
         self.0.set_mute(value)
     }
-    fn set_static_delay(&mut self, value: u16) -> Result<(), OutputError> {
-        self.0.set_static_delay(value)
+    fn set_output_delay(&mut self, value: u16) -> Result<(), OutputError> {
+        self.0.set_output_delay(value)
     }
 }
 
@@ -74,8 +74,8 @@ impl OutputAdapter for Box<dyn OutputAdapter> {
     fn set_mute(&mut self, value: bool) -> Result<(), OutputError> {
         self.as_mut().set_mute(value)
     }
-    fn set_static_delay(&mut self, value: u16) -> Result<(), OutputError> {
-        self.as_mut().set_static_delay(value)
+    fn set_output_delay(&mut self, value: u16) -> Result<(), OutputError> {
+        self.as_mut().set_output_delay(value)
     }
 }
 
@@ -280,7 +280,7 @@ impl PlayerProducer {
             urgent.commands = ControlUpdate {
                 volume: Some(controls.volume),
                 muted: Some(controls.muted),
-                static_delay_ms: Some(controls.static_delay_ms),
+                output_delay_ms: Some(controls.output_delay_ms),
             };
         });
     }
@@ -310,10 +310,10 @@ impl PlayerProducer {
             urgent.commands.muted = Some(value);
         });
     }
-    pub(crate) fn set_static_delay(&self, value: u16) {
+    pub(crate) fn set_output_delay(&self, value: u16) {
         self.fence.urgent.send_modify(|urgent| {
             urgent.version = urgent.version.wrapping_add(1);
-            urgent.commands.static_delay_ms = Some(value);
+            urgent.commands.output_delay_ms = Some(value);
         });
     }
     pub(crate) fn clear(&self) -> Result<(), ProducerError> {
@@ -731,7 +731,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
     ///     PlayerStateUpdate {
     ///         volume: Some(controls.volume),
     ///         muted: Some(controls.muted),
-    ///         output_delay_ms: Some(controls.static_delay_ms),
+    ///         output_delay_ms: Some(controls.output_delay_ms),
     ///         ..initial_state
     ///     }
     /// }
@@ -845,7 +845,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
                     ControlUpdate {
                         volume: update.volume.or(pending.volume),
                         muted: update.muted.or(pending.muted),
-                        static_delay_ms: update.static_delay_ms.or(pending.static_delay_ms),
+                        output_delay_ms: update.output_delay_ms.or(pending.output_delay_ms),
                     },
                     urgent.version,
                 ));
@@ -859,7 +859,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
         self.update_controls(ControlUpdate {
             volume: Some(controls.volume),
             muted: Some(controls.muted),
-            static_delay_ms: Some(controls.static_delay_ms),
+            output_delay_ms: Some(controls.output_delay_ms),
         })
     }
     /// Closes the session and joins its control driver.
@@ -904,7 +904,7 @@ mod tests {
         mismatch_commit: bool,
         setter_gate: Option<SetterGate>,
         setter_gate_enabled: Arc<AtomicBool>,
-        record_static_delay: bool,
+        record_output_delay: bool,
         controls: Arc<parking_lot::Mutex<AppliedControls>>,
         calls: Arc<parking_lot::Mutex<Vec<String>>>,
     }
@@ -974,10 +974,10 @@ mod tests {
             self.controls.lock().muted = muted;
             Ok(())
         }
-        fn set_static_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
-            self.controls.lock().static_delay_ms = delay_ms;
-            if self.record_static_delay {
-                self.calls.lock().push(format!("static_delay:{delay_ms}"));
+        fn set_output_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
+            self.controls.lock().output_delay_ms = delay_ms;
+            if self.record_output_delay {
+                self.calls.lock().push(format!("output_delay:{delay_ms}"));
             }
             Ok(())
         }
@@ -999,8 +999,8 @@ mod tests {
         fn set_mute(&self, muted: bool) -> Result<(), OutputError> {
             self.0.set_mute(muted)
         }
-        fn set_static_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
-            self.0.set_static_delay(delay_ms)
+        fn set_output_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
+            self.0.set_output_delay(delay_ms)
         }
     }
 
@@ -1018,11 +1018,11 @@ mod tests {
             mismatch_commit: false,
             setter_gate: None,
             setter_gate_enabled: Arc::new(AtomicBool::new(true)),
-            record_static_delay: false,
+            record_output_delay: false,
             controls: Arc::new(parking_lot::Mutex::new(AppliedControls {
                 volume: 0,
                 muted: false,
-                static_delay_ms: 0,
+                output_delay_ms: 0,
             })),
             calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
@@ -1063,7 +1063,7 @@ mod tests {
         AppliedControls {
             volume: 80,
             muted: false,
-            static_delay_ms: 0,
+            output_delay_ms: 0,
         }
     }
 
@@ -1126,11 +1126,11 @@ mod tests {
             })
             .unwrap();
         producer.set_mute(true);
-        producer.set_static_delay(60);
+        producer.set_output_delay(60);
         tokio::task::yield_now().await;
         let state = session.controls().borrow().clone();
         assert_eq!(
-            (state.volume, state.muted, state.static_delay_ms),
+            (state.volume, state.muted, state.output_delay_ms),
             (25, true, 60)
         );
         assert!(calls.lock().iter().all(|call| call != "volume:60"));
@@ -1162,7 +1162,7 @@ mod tests {
         let session = receiver.attach_with_driver_gate(output, Arc::clone(&driver_gate));
         let mut controls_rx = session.controls();
         producer.set_mute(true);
-        producer.set_static_delay(37);
+        producer.set_output_delay(37);
         session
             .update_controls(ControlUpdate {
                 volume: Some(25),
@@ -1180,7 +1180,7 @@ mod tests {
             AppliedControls {
                 volume: 25,
                 muted: true,
-                static_delay_ms: 37,
+                output_delay_ms: 37,
             }
         );
         assert_eq!(*output_state.lock(), *controls_rx.borrow());
@@ -1198,7 +1198,7 @@ mod tests {
             parking_lot::Mutex::new(first_release_rx),
         )));
         let setter_gate_enabled = Arc::clone(&output.setter_gate_enabled);
-        output.record_static_delay = true;
+        output.record_output_delay = true;
         let calls = Arc::clone(&output.calls);
         let actual = Arc::clone(&output.controls);
         output.setter_gate_enabled.store(false, Ordering::Release);
@@ -1226,7 +1226,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             second_started_tx.send(()).unwrap();
             let result = second_session.update_controls(ControlUpdate {
-                static_delay_ms: Some(37),
+                output_delay_ms: Some(37),
                 ..ControlUpdate::default()
             });
             second_result_tx.send(result).unwrap();
@@ -1252,7 +1252,7 @@ mod tests {
         driver_gate.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut controls_rx = session.controls();
-            while controls_rx.borrow().volume != 25 || controls_rx.borrow().static_delay_ms != 37 {
+            while controls_rx.borrow().volume != 25 || controls_rx.borrow().output_delay_ms != 37 {
                 controls_rx.changed().await.unwrap();
             }
         })
@@ -1263,10 +1263,10 @@ mod tests {
             AppliedControls {
                 volume: 25,
                 muted: false,
-                static_delay_ms: 37,
+                output_delay_ms: 37,
             }
         );
-        assert_eq!(calls.lock().as_slice(), ["volume:25", "static_delay:37"]);
+        assert_eq!(calls.lock().as_slice(), ["volume:25", "output_delay:37"]);
         drop(producer);
     }
 
@@ -1433,7 +1433,7 @@ mod tests {
             AppliedControls {
                 volume: 0,
                 muted: true,
-                static_delay_ms: 0,
+                output_delay_ms: 0,
             }
         );
         assert_eq!(*actual.lock(), *session.controls().borrow());
@@ -1643,7 +1643,7 @@ mod tests {
         producer.set_controls(AppliedControls {
             volume: 31,
             muted: true,
-            static_delay_ms: 47,
+            output_delay_ms: 47,
         });
         controls_rx.changed().await.unwrap();
         assert_eq!(
@@ -1651,7 +1651,7 @@ mod tests {
             AppliedControls {
                 volume: 31,
                 muted: true,
-                static_delay_ms: 47,
+                output_delay_ms: 47,
             }
         );
     }
@@ -1677,7 +1677,7 @@ mod tests {
         let (receiver, _) = PlayerReceiver::channel(AppliedControls {
             volume: 255,
             muted: true,
-            static_delay_ms: 9_999,
+            output_delay_ms: 9_999,
         });
         let output = output();
         let state = Arc::clone(&output.controls);
@@ -1687,7 +1687,7 @@ mod tests {
             AppliedControls {
                 volume: 100,
                 muted: true,
-                static_delay_ms: 5_000,
+                output_delay_ms: 5_000,
             }
         );
         assert_eq!(
@@ -1695,7 +1695,7 @@ mod tests {
             AppliedControls {
                 volume: 100,
                 muted: true,
-                static_delay_ms: 5_000
+                output_delay_ms: 5_000
             }
         );
     }
@@ -1744,14 +1744,14 @@ mod tests {
         let (receiver, producer) = PlayerReceiver::channel(AppliedControls {
             volume: 11,
             muted: true,
-            static_delay_ms: 222,
+            output_delay_ms: 222,
         });
         producer.set_volume(33);
         let session = receiver.attach(output());
         let controls = session.controls();
         assert_eq!(controls.borrow().volume, 33);
         assert!(controls.borrow().muted);
-        assert_eq!(controls.borrow().static_delay_ms, 222);
+        assert_eq!(controls.borrow().output_delay_ms, 222);
     }
 
     #[tokio::test]
@@ -1759,14 +1759,14 @@ mod tests {
         let (receiver, producer) = PlayerReceiver::channel(AppliedControls {
             volume: 255,
             muted: false,
-            static_delay_ms: 9999,
+            output_delay_ms: 9999,
         });
         let session = receiver.attach_empty::<FakeOutput>();
         let mut controls_rx = session.controls();
         producer.set_controls(AppliedControls {
             volume: 33,
             muted: true,
-            static_delay_ms: 42,
+            output_delay_ms: 42,
         });
         controls_rx.changed().await.unwrap();
         let permit = session.begin_output_install().unwrap();
@@ -1780,11 +1780,11 @@ mod tests {
             AppliedControls {
                 volume: 33,
                 muted: true,
-                static_delay_ms: 42
+                output_delay_ms: 42
             }
         );
         assert_eq!(session.controls().borrow().volume, 33);
-        assert_eq!(session.controls().borrow().static_delay_ms, 42);
+        assert_eq!(session.controls().borrow().output_delay_ms, 42);
     }
 
     #[tokio::test]
@@ -2351,7 +2351,7 @@ mod tests {
         let (receiver, producer) = PlayerReceiver::channel(AppliedControls {
             volume: 50,
             muted: false,
-            static_delay_ms: 0,
+            output_delay_ms: 0,
         });
         let failing = output();
         failing

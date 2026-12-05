@@ -370,6 +370,7 @@ pub(crate) fn format_matches(a: &AudioFormatSpec, b: &AudioFormatSpec) -> bool {
 fn clamp_player_state(mut player: PlayerState) -> PlayerState {
     player.output_delay_ms = player.output_delay_ms.min(MAX_TIMING_MS as u16);
     player.min_buffer_ms = player.min_buffer_ms.min(MAX_TIMING_MS);
+    player.volume = player.volume.map(|volume| volume.min(100));
     player
 }
 
@@ -555,6 +556,21 @@ mod tests {
         assert_eq!(player.min_buffer_ms, 5_000);
         // required_lead_time_ms has no upper bound in the spec.
         assert_eq!(player.required_lead_time_ms, 250);
+    }
+
+    #[test]
+    fn initial_state_clamps_volume_to_wire_range() {
+        let builder = player_builder(PlayerState {
+            volume: Some(250),
+            ..PlayerState::default()
+        });
+        let player = builder
+            .into_params()
+            .unwrap()
+            .initial_state
+            .player
+            .expect("player state");
+        assert_eq!(player.volume, Some(100));
     }
 
     #[test]

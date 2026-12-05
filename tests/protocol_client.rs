@@ -290,7 +290,7 @@ impl PlayerOutput for TestOutput {
     fn set_mute(&self, _: bool) -> Result<(), OutputError> {
         Ok(())
     }
-    fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+    fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
         Ok(())
     }
 }

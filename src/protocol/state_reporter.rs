@@ -36,7 +36,7 @@ fn apply_controls(base: &mut PlayerState, controls: &AppliedControls) {
     if base.muted.is_some() {
         base.muted = Some(controls.muted);
     }
-    base.output_delay_ms = controls.static_delay_ms;
+    base.output_delay_ms = controls.output_delay_ms;
 }
 
 /// Merge a partial player update into the retained complete snapshot.
@@ -153,7 +153,7 @@ pub(crate) async fn run(mut config: Config) {
         |initial| AppliedControls {
             volume: initial.volume.unwrap_or(100),
             muted: initial.muted.unwrap_or(false),
-            static_delay_ms: initial.output_delay_ms,
+            output_delay_ms: initial.output_delay_ms,
         },
     );
     let current = config.controls.borrow().clone();
@@ -347,7 +347,7 @@ mod tests {
         AppliedControls {
             volume,
             muted: false,
-            static_delay_ms: 0,
+            output_delay_ms: 0,
         }
     }
 

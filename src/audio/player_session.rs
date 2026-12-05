@@ -27,7 +27,7 @@ use super::diagnostics::DiagnosticScope;
 use crate::audio::{AudioBuffer, AudioFormat};
 use crate::generation::{OutputIncarnation, StreamGeneration};
 
-const MAX_STATIC_DELAY_MS: u16 = 5_000;
+const MAX_OUTPUT_DELAY_MS: u16 = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Playback controls applied independently of media preparation.
@@ -37,7 +37,7 @@ pub struct AppliedControls {
     /// Whether playback is muted.
     pub muted: bool,
     /// Static delay in milliseconds, clamped to at most 5000 when applied.
-    pub static_delay_ms: u16,
+    pub output_delay_ms: u16,
 }
 
 /// A partial playback-control update. Requested fields override pending values
@@ -48,8 +48,8 @@ pub struct ControlUpdate {
     pub volume: Option<u8>,
     /// Requested mute state.
     pub muted: Option<bool>,
-    /// Requested static delay, clamped to at most 5000 milliseconds when applied.
-    pub static_delay_ms: Option<u16>,
+    /// Requested output delay, clamped to at most 5000 milliseconds when applied.
+    pub output_delay_ms: Option<u16>,
 }
 
 impl ControlUpdate {
@@ -60,8 +60,8 @@ impl ControlUpdate {
         if let Some(value) = self.muted {
             controls.muted = value;
         }
-        if let Some(value) = self.static_delay_ms {
-            controls.static_delay_ms = value;
+        if let Some(value) = self.output_delay_ms {
+            controls.output_delay_ms = value;
         }
         *controls = controls.clone().normalized();
     }
@@ -72,7 +72,7 @@ impl AppliedControls {
         Self {
             volume: self.volume.min(100),
             muted: self.muted,
-            static_delay_ms: self.static_delay_ms.min(MAX_STATIC_DELAY_MS),
+            output_delay_ms: self.output_delay_ms.min(MAX_OUTPUT_DELAY_MS),
         }
     }
 }
@@ -112,7 +112,7 @@ pub(crate) trait OutputAdapter: Send + 'static {
     fn clear(&mut self) -> Result<(), OutputError>;
     fn set_volume(&mut self, volume: u8) -> Result<(), OutputError>;
     fn set_mute(&mut self, muted: bool) -> Result<(), OutputError>;
-    fn set_static_delay(&mut self, delay_ms: u16) -> Result<(), OutputError>;
+    fn set_output_delay(&mut self, delay_ms: u16) -> Result<(), OutputError>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -463,8 +463,8 @@ impl<O: OutputAdapter> Coordinator<O> {
             if before.muted != controls.muted {
                 output.set_mute(controls.muted)?;
             }
-            if before.static_delay_ms != controls.static_delay_ms {
-                output.set_static_delay(controls.static_delay_ms)?;
+            if before.output_delay_ms != controls.output_delay_ms {
+                output.set_output_delay(controls.output_delay_ms)?;
             }
             Ok(())
         })();
@@ -575,7 +575,7 @@ impl<O: OutputAdapter> InstallPermit<O> {
         let applied = output
             .set_volume(controls.volume)
             .and_then(|_| output.set_mute(controls.muted))
-            .and_then(|_| output.set_static_delay(controls.static_delay_ms));
+            .and_then(|_| output.set_output_delay(controls.output_delay_ms));
         if let Err(error) = applied {
             Coordinator::from_shared(Arc::clone(&self.shared)).lose_output_locked(
                 &mut state,
@@ -772,8 +772,8 @@ mod tests {
             self.controls.muted = muted;
             Ok(())
         }
-        fn set_static_delay(&mut self, delay_ms: u16) -> Result<(), OutputError> {
-            self.controls.static_delay_ms = delay_ms;
+        fn set_output_delay(&mut self, delay_ms: u16) -> Result<(), OutputError> {
+            self.controls.output_delay_ms = delay_ms;
             Ok(())
         }
     }
@@ -797,7 +797,7 @@ mod tests {
         AppliedControls {
             volume: 255,
             muted: true,
-            static_delay_ms: 9999,
+            output_delay_ms: 9999,
         }
     }
     fn fake(clears: Arc<AtomicUsize>) -> FakeOutput {
@@ -811,7 +811,7 @@ mod tests {
             controls: AppliedControls {
                 volume: 0,
                 muted: false,
-                static_delay_ms: 0,
+                output_delay_ms: 0,
             },
             commit_gate: None,
             setter_gate: None,
@@ -837,8 +837,8 @@ mod tests {
         fn set_mute(&mut self, muted: bool) -> Result<(), OutputError> {
             self.0.set_mute(muted)
         }
-        fn set_static_delay(&mut self, delay_ms: u16) -> Result<(), OutputError> {
-            self.0.set_static_delay(delay_ms)
+        fn set_output_delay(&mut self, delay_ms: u16) -> Result<(), OutputError> {
+            self.0.set_output_delay(delay_ms)
         }
     }
 
@@ -1197,12 +1197,12 @@ mod tests {
             ..ControlUpdate::default()
         });
         c.apply_patch(ControlUpdate {
-            static_delay_ms: Some(9000),
+            output_delay_ms: Some(9000),
             ..ControlUpdate::default()
         });
         let state = c.shared.session.lock();
         assert_eq!(state.controls.volume, 100);
-        assert_eq!(state.controls.static_delay_ms, 5000);
+        assert_eq!(state.controls.output_delay_ms, 5000);
         assert!(state.controls.muted);
     }
     #[test]
@@ -1250,7 +1250,7 @@ mod tests {
         let stale = AppliedControls {
             volume: 3,
             muted: false,
-            static_delay_ms: 1,
+            output_delay_ms: 1,
         };
         let permit = c.begin_install().unwrap();
         permit

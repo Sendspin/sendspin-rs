@@ -285,7 +285,7 @@ impl ReceiveSinks {
                         PlayerCommandType::Mute => self.player.set_mute(player.mute.unwrap()),
                         PlayerCommandType::SetOutputDelay => self
                             .player
-                            .set_static_delay(player.output_delay_ms.unwrap()),
+                            .set_output_delay(player.output_delay_ms.unwrap()),
                         _ => unreachable!(),
                     }
                 } else if !valid {
@@ -329,7 +329,7 @@ mod tests {
         fn set_mute(&self, _: bool) -> Result<(), OutputError> {
             Ok(())
         }
-        fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+        fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
             Ok(())
         }
     }
@@ -388,7 +388,7 @@ mod tests {
         AppliedControls {
             volume: 50,
             muted: false,
-            static_delay_ms: 0,
+            output_delay_ms: 0,
         }
     }
     fn reported(available: bool, commands: Vec<PlayerStateCommand>) -> Reported {

@@ -83,6 +83,32 @@ With unpaired access on, any device on your network can act as a server for this
 
 The persistence store keeps the client's identity key. Keep it across restarts, since the client gets a new `client_id` whenever the key is lost.
 
+## Player state and persistence
+
+The client reports complete `client/state` snapshots to the server: every
+message carries `available`, and every role object it includes is a full
+snapshot. Availability is set once at build time via `initial_sync_state`
+or toggled at runtime with `enter_external_source()` /`exit_external_source()`;
+while unavailable the client discards audio but still processes stream
+lifecycle messages.
+
+The server only honors player commands the latest reported
+`supported_commands` advertises: a command outside that list is ignored, and
+capability changes take effect with the next `client/state` actually
+written.
+
+Player output timing and the format preference are application-owned:
+
+- **Persist `output_delay_ms`** across reboots and server reconnects -
+  required by the spec (and worth keeping per audio output, since it
+  compensates for speakers or amplifiers beyond the device's port).
+- **Persist `volume`/`muted`** - recommended, for the same reason.
+- These belong in your own application state (see `controls.json` in
+  `examples/player`), **not** the library's persistence store, which only
+  keeps the identity key above.
+- `set_player_format`/`clear_player_format` express a codec preference in
+  `client/state`; `set_player_state` reports other player fields.
+
 ## Architecture
 
 See [docs/rust-thoughts.md](docs/rust-thoughts.md) for detailed architecture and implementation notes.

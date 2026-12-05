@@ -122,7 +122,7 @@ impl PlayerOutput for GatedOutput {
     fn set_mute(&self, _: bool) -> Result<(), OutputError> {
         Ok(())
     }
-    fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+    fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
         Ok(())
     }
 }
@@ -161,7 +161,7 @@ impl PlayerOutput for RecordedOutput {
     fn set_mute(&self, _: bool) -> Result<(), OutputError> {
         Ok(())
     }
-    fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+    fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
         Ok(())
     }
 }
@@ -180,7 +180,7 @@ impl PlayerOutput for Events {
     fn set_mute(&self, _: bool) -> Result<(), OutputError> {
         Ok(())
     }
-    fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+    fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
         Ok(())
     }
 }
@@ -1228,7 +1228,7 @@ async fn reporter_omits_disabled_fields_and_deduplicates_local_controls() {
     assert_eq!(player.muted, None);
     session
         .update_controls(sendspin::audio::ControlUpdate {
-            static_delay_ms: Some(22),
+            output_delay_ms: Some(22),
             ..Default::default()
         })
         .unwrap();
