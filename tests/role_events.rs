@@ -537,6 +537,39 @@ async fn queued_codec_transition(first: Codec) {
         }
     );
     assert_ne!(opus_reference.as_ref(), pcm_reference.as_ref());
+    // A compatible format change retains the output: neither a session
+    // clear event nor an output clear separates the two epochs.
+    // A real stream/clear still clears afterward.
+    assert_eq!(
+        *output.clears.lock().unwrap(),
+        0,
+        "compatible format change must not clear the output"
+    );
+    f.server_tx
+        .send(
+            serde_json::to_string(&Message::StreamClear(StreamClear {
+                server_transmitted: 1_000,
+                roles: None,
+            }))
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+    match timeout(Duration::from_secs(5), session.recv())
+        .await
+        .expect("clear event")
+        .unwrap()
+    {
+        PlayerEvent::Clear => {}
+        other => panic!("expected clear after the transition, got {other:?}"),
+    }
+    timeout(Duration::from_secs(5), async {
+        while *output.clears.lock().unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the real stream/clear must still clear the output");
 }
 
 #[tokio::test]
