@@ -6,13 +6,41 @@ use sendspin::audio::{
     PlayerStatus, SyncedPlayer, SyncedPlayerConfig,
 };
 use sendspin::protocol::messages::{
-    AudioFormatSpec, PlayerState, PlayerStateCommand, PlayerV1Support,
+    AudioFormatSpec, PlayerState, PlayerStateCommand, PlayerV1Support, StreamPlayerConfig,
 };
 use sendspin::sync::ClockSync;
 use sendspin::{FileStore, ProtocolClientBuilder};
 use std::error::Error;
 
 type SharedClock = std::sync::Arc<parking_lot::Mutex<ClockSync>>;
+
+/// Player controls the application owns across restarts.
+///
+/// The spec requires clients to persist `output_delay_ms` across reboots
+/// and reconnects, and recommends persisting volume/mute. These live in the
+/// application's own `controls.json`, not the library's persistence store —
+/// that store only keeps the identity key that gives the client its
+/// `client_id`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedControls {
+    output_delay_ms: u16,
+    volume: u8,
+    muted: bool,
+}
+
+impl PersistedControls {
+    fn load(dir: &std::path::Path) -> Self {
+        std::fs::read_to_string(dir.join("controls.json"))
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let json = serde_json::to_string(self).map_err(std::io::Error::other)?;
+        std::fs::write(dir.join("controls.json"), json)
+    }
+}
 
 fn install_output(
     session: &mut PlayerSession,
@@ -46,14 +74,18 @@ async fn receive_audio(
     clock_sync: SharedClock,
     output: &mut Option<SyncedPlayer>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut decoder: Option<StreamDecoder> = None;
+    // The decoder follows each work's receipt-time epoch, not the latest
+    // start: a format change never re-decodes held chunks with the new
+    // configuration.
+    let mut decoder: Option<(StreamDecoder, StreamPlayerConfig)> = None;
+    let mut stream_format: Option<AudioFormat> = None;
     while let Some(event) = session.recv().await {
         match event {
             PlayerEvent::OutputLost(error) => {
                 log::warn!("Audio output lost, reopening: {error}");
                 drop(output.take());
-                if let Some(state) = decoder.as_ref() {
-                    install_output(session, state.format(), &clock_sync, output)?;
+                if let Some(format) = stream_format.as_ref() {
+                    install_output(session, format, &clock_sync, output)?;
                 }
             }
             PlayerEvent::Start(config) => {
@@ -66,12 +98,16 @@ async fn receive_audio(
                 if !reusable {
                     install_output(session, state.format(), &clock_sync, output)?;
                 }
-                decoder = Some(state);
+                stream_format = Some(state.format().clone());
             }
             PlayerEvent::Audio(work) => {
-                let Some(state) = decoder.as_ref() else {
+                let Some(format) = work.format() else {
                     continue;
                 };
+                if decoder.as_ref().is_none_or(|(_, epoch)| epoch != format) {
+                    decoder = Some((StreamDecoder::new(format)?, format.clone()));
+                }
+                let (state, _) = decoder.as_ref().unwrap();
                 let samples = state.decode(work.data())?;
                 let buffer = AudioBuffer {
                     timestamp: work.timestamp(),
@@ -89,6 +125,7 @@ async fn receive_audio(
                 session.release_output()?;
                 drop(output.take());
                 decoder = None;
+                stream_format = None;
             }
         }
     }
@@ -111,8 +148,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let data_dir = std::env::args()
         .nth(3)
         .unwrap_or_else(|| "sendspin-player-data".into());
+    let data_dir = std::path::PathBuf::from(data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+    let controls = PersistedControls::load(&data_dir);
     let client = ProtocolClientBuilder::builder()
-        .persistence(std::sync::Arc::new(FileStore::new(data_dir)))
+        .persistence(std::sync::Arc::new(FileStore::new(&data_dir)))
         .unpaired_access(true)
         .name(name)
         .player_v1_support(PlayerV1Support {
@@ -152,12 +192,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             supported_commands: vec!["volume".into(), "mute".into()],
         })
         .initial_player_state(PlayerState {
-            volume: Some(100),
-            muted: Some(false),
-            static_delay_ms: Some(0),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: Some(vec![PlayerStateCommand::SetStaticDelay]),
+            volume: Some(controls.volume),
+            muted: Some(controls.muted),
+            output_delay_ms: controls.output_delay_ms,
+            required_lead_time_ms: 500,
+            min_buffer_ms: 500,
+            supported_commands: vec![PlayerStateCommand::SetOutputDelay],
+            format: None,
         })
         .build()
         .connect(&server)
@@ -167,8 +208,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
     drop(conn.visualizer);
     drop(conn.messages);
     let mut session: PlayerSession = conn.player.attach_empty();
+    // Persist every applied control change, including set_output_delay
+    // commands arriving from the server.
+    let persistence = {
+        let dir = data_dir.clone();
+        let mut watch = session.controls();
+        tokio::spawn(async move {
+            while watch.changed().await.is_ok() {
+                let controls = watch.borrow().clone();
+                let _ = PersistedControls {
+                    output_delay_ms: controls.output_delay_ms,
+                    volume: controls.volume,
+                    muted: controls.muted,
+                }
+                .save(&dir)
+                .map_err(|error| log::warn!("Could not persist controls: {error}"));
+            }
+        })
+    };
     let mut output = None;
     let result = receive_audio(&mut session, conn.clock_sync.clone(), &mut output).await;
+    persistence.abort();
     session.shutdown().await;
     drop(output);
     drop(conn.guard);

@@ -45,7 +45,7 @@ impl PlayerOutput for ManagerOutput {
     fn set_mute(&self, _: bool) -> Result<(), OutputError> {
         Ok(())
     }
-    fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+    fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
         Ok(())
     }
 }
@@ -171,6 +171,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .send(WsMessage::Text(
             serde_json::to_string(&Message::StreamStart(
                 sendspin::protocol::messages::StreamStart {
+                    server_transmitted: 1_000,
                     player: Some(sendspin::protocol::messages::StreamPlayerConfig {
                         codec: "pcm".into(),
                         sample_rate: 48_000,
@@ -188,6 +189,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .unwrap();
     let mut frame_a = vec![binary_types::PLAYER_AUDIO];
     frame_a.extend_from_slice(&11i64.to_be_bytes());
+    frame_a.extend_from_slice(&500u32.to_be_bytes());
     frame_a.extend_from_slice(&[0, 1, 0, 2]);
     peer_a
         .writer
@@ -253,6 +255,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .send(WsMessage::Text(
             serde_json::to_string(&Message::StreamStart(
                 sendspin::protocol::messages::StreamStart {
+                    server_transmitted: 1_000,
                     player: Some(sendspin::protocol::messages::StreamPlayerConfig {
                         codec: "pcm".into(),
                         sample_rate: 48_000,
@@ -270,6 +273,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .unwrap();
     let mut frame_b = vec![binary_types::PLAYER_AUDIO];
     frame_b.extend_from_slice(&22i64.to_be_bytes());
+    frame_b.extend_from_slice(&500u32.to_be_bytes());
     frame_b.extend_from_slice(&[3, 4, 5, 6]);
     peer_b
         .writer
