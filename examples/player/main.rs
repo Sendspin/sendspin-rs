@@ -6,7 +6,7 @@ use sendspin::audio::{
     PlayerStatus, SyncedPlayer, SyncedPlayerConfig,
 };
 use sendspin::protocol::messages::{
-    AudioFormatSpec, PlayerState, PlayerStateCommand, PlayerV1Support,
+    AudioFormatSpec, PlayerState, PlayerStateCommand, PlayerV1Support, StreamPlayerConfig,
 };
 use sendspin::sync::ClockSync;
 use sendspin::{FileStore, ProtocolClientBuilder};
@@ -46,14 +46,18 @@ async fn receive_audio(
     clock_sync: SharedClock,
     output: &mut Option<SyncedPlayer>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut decoder: Option<StreamDecoder> = None;
+    // The decoder follows each work's receipt-time epoch, not the latest
+    // start: a format change never re-decodes held chunks with the new
+    // configuration.
+    let mut decoder: Option<(StreamDecoder, StreamPlayerConfig)> = None;
+    let mut stream_format: Option<AudioFormat> = None;
     while let Some(event) = session.recv().await {
         match event {
             PlayerEvent::OutputLost(error) => {
                 log::warn!("Audio output lost, reopening: {error}");
                 drop(output.take());
-                if let Some(state) = decoder.as_ref() {
-                    install_output(session, state.format(), &clock_sync, output)?;
+                if let Some(format) = stream_format.as_ref() {
+                    install_output(session, format, &clock_sync, output)?;
                 }
             }
             PlayerEvent::Start(config) => {
@@ -66,12 +70,16 @@ async fn receive_audio(
                 if !reusable {
                     install_output(session, state.format(), &clock_sync, output)?;
                 }
-                decoder = Some(state);
+                stream_format = Some(state.format().clone());
             }
             PlayerEvent::Audio(work) => {
-                let Some(state) = decoder.as_ref() else {
+                let Some(format) = work.format() else {
                     continue;
                 };
+                if decoder.as_ref().is_none_or(|(_, epoch)| epoch != format) {
+                    decoder = Some((StreamDecoder::new(format)?, format.clone()));
+                }
+                let (state, _) = decoder.as_ref().unwrap();
                 let samples = state.decode(work.data())?;
                 let buffer = AudioBuffer {
                     timestamp: work.timestamp(),
@@ -89,6 +97,7 @@ async fn receive_audio(
                 session.release_output()?;
                 drop(output.take());
                 decoder = None;
+                stream_format = None;
             }
         }
     }

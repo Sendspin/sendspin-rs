@@ -471,6 +471,11 @@ async fn queued_codec_transition(first: Codec) {
             other => panic!("expected audio at timestamp {expected_timestamp}, got {other:?}"),
         };
         assert_eq!(work.timestamp(), expected_timestamp);
+        assert_eq!(
+            work.format().map(|format| format.codec.as_str()),
+            Some(config.codec.as_str()),
+            "work must carry the format in effect when it was received"
+        );
         let expected_data = match codec {
             Codec::Pcm => &pcm_data[..],
             Codec::Opus => &opus_data[..],

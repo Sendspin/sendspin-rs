@@ -973,7 +973,7 @@ pub struct StreamStart {
 }
 
 /// Stream player configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamPlayerConfig {
     /// Audio codec name
     pub codec: String,

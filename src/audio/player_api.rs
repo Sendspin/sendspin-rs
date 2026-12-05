@@ -84,6 +84,10 @@ enum RawEvent {
     Audio {
         generation: StreamGeneration,
         chunk: AudioChunk,
+        /// The `stream/start` configuration in effect when this chunk was
+        /// received: buffered chunks must decode against their own epoch,
+        /// not a later one.
+        format: Option<Arc<StreamPlayerConfig>>,
     },
     Clear(StreamGeneration),
     End(StreamGeneration),
@@ -140,6 +144,7 @@ pub struct AudioWork {
     commit: Option<CommitFn>,
     generation: StreamGeneration,
     chunk: AudioChunk,
+    format: Option<Arc<StreamPlayerConfig>>,
     fence: Arc<SessionFence>,
 }
 
@@ -148,6 +153,7 @@ impl AudioWork {
         work: W,
         generation: StreamGeneration,
         chunk: AudioChunk,
+        format: Option<Arc<StreamPlayerConfig>>,
         fence: Arc<SessionFence>,
         commit: impl FnOnce(W, StreamGeneration, AudioBuffer) -> Result<(), CommitRejected>
             + Send
@@ -166,6 +172,7 @@ impl AudioWork {
             })),
             generation,
             chunk,
+            format,
             fence,
         }
     }
@@ -173,6 +180,18 @@ impl AudioWork {
     /// Returns the server-time timestamp in microseconds.
     pub fn timestamp(&self) -> i64 {
         self.chunk.timestamp
+    }
+
+    /// The `stream/start` configuration in effect when this chunk was
+    /// received.
+    ///
+    /// A new `stream/start` does not invalidate already-received work:
+    /// decode each chunk with the format stamped here rather than the
+    /// latest event's, and do not let a stateful decoder carry across a
+    /// change of epoch. `None` when the chunk arrived before any
+    /// `stream/start`.
+    pub fn format(&self) -> Option<&StreamPlayerConfig> {
+        self.format.as_deref()
     }
     /// Returns the encoded payload.
     pub fn data(&self) -> &[u8] {
@@ -240,11 +259,18 @@ pub(crate) struct PlayerProducer {
     tx: mpsc::UnboundedSender<RawEvent>,
     fence: Arc<SessionFence>,
     generation: Arc<Mutex<StreamGeneration>>,
+    /// The format epoch announced by the latest `stream/start`; stamped on
+    /// every chunk at receipt so held work keeps its own configuration.
+    current_format: Mutex<Option<Arc<StreamPlayerConfig>>>,
 }
 impl PlayerProducer {
     pub(crate) fn start(&self, config: StreamPlayerConfig) -> Result<(), ProducerError> {
+        let config = Arc::new(config);
+        // Install the epoch before the event so a chunk dispatched
+        // immediately afterward stamps the new configuration, never the old.
+        *self.current_format.lock() = Some(Arc::clone(&config));
         self.tx
-            .send(RawEvent::Start(config))
+            .send(RawEvent::Start((*config).clone()))
             .map_err(|_| ProducerError::ReceiverClosed)
     }
     #[cfg(test)]
@@ -263,8 +289,13 @@ impl PlayerProducer {
         if self.fence.admission.is_closed() {
             return Err(ProducerError::ReceiverClosed);
         }
+        let format = self.current_format.lock().clone();
         self.tx
-            .send(RawEvent::Audio { generation, chunk })
+            .send(RawEvent::Audio {
+                generation,
+                chunk,
+                format,
+            })
             .map_err(|_| ProducerError::ReceiverClosed)
     }
     pub(crate) fn set_volume(&self, value: u8) {
@@ -367,6 +398,7 @@ impl PlayerReceiver {
             tx,
             fence: Arc::clone(&fence),
             generation: Arc::clone(&generation),
+            current_format: Mutex::new(None),
         };
         let receiver = Self { rx, fence };
         (receiver, producer)
@@ -759,7 +791,11 @@ impl<O: PlayerOutput> PlayerSession<O> {
                 event = receiver.rx.recv() => event?,
             };
             match event {
-                RawEvent::Audio { generation, chunk } => {
+                RawEvent::Audio {
+                    generation,
+                    chunk,
+                    format,
+                } => {
                     let coordinator = &self.coordinator;
                     if coordinator.admission().is_closed()
                         || generation < coordinator.current_generation()
@@ -771,6 +807,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
                         work,
                         generation,
                         chunk,
+                        format,
                         Arc::clone(&receiver.fence),
                         |work, generation, buffer| work.commit_at(generation, buffer),
                     )));
@@ -2478,5 +2515,61 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(install.join().unwrap(), Err(InstallRejected::Closed));
         assert_eq!(*session.status().borrow(), PlayerStatus::Closed);
+    }
+
+    #[tokio::test]
+    async fn audio_work_keeps_receipt_time_format_across_format_change() {
+        // A new stream/start is not a boundary: buffered chunks keep the
+        // format that was in effect when they were received, so held work
+        // still decodes and commits with its own epoch's configuration.
+        let (receiver, producer) = PlayerReceiver::channel(controls());
+        let output = output();
+        let commits = Arc::clone(&output.commits);
+        let clears = Arc::clone(&output.clears);
+        let mut session = receiver.attach(output);
+        let pcm = StreamPlayerConfig {
+            codec: "pcm".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            bit_depth: 16,
+            codec_header: None,
+        };
+        let flac = StreamPlayerConfig {
+            codec: "flac".into(),
+            sample_rate: 44_100,
+            channels: 2,
+            bit_depth: 16,
+            codec_header: Some("aGVhZGVy".into()),
+        };
+
+        producer.start(pcm.clone()).unwrap();
+        assert!(matches!(session.recv().await, Some(PlayerEvent::Start(_))));
+        producer.audio(chunk()).unwrap();
+        let work_a = match session.recv().await {
+            Some(PlayerEvent::Audio(work)) => work,
+            other => panic!("expected audio work, got {other:?}"),
+        };
+        assert_eq!(work_a.format(), Some(&pcm));
+
+        // Format changes mid-stream; the held work from the first epoch is
+        // neither invalidated nor re-stamped.
+        producer.start(flac.clone()).unwrap();
+        producer.audio(chunk()).unwrap();
+        assert!(matches!(session.recv().await, Some(PlayerEvent::Start(_))));
+        let work_b = match session.recv().await {
+            Some(PlayerEvent::Audio(work)) => work,
+            other => panic!("expected audio work, got {other:?}"),
+        };
+
+        assert_eq!(work_a.format(), Some(&pcm), "held work keeps its epoch");
+        assert_eq!(work_b.format(), Some(&flac));
+        work_a.commit(buffer()).expect("epoch-A work still commits");
+        work_b.commit(buffer()).expect("epoch-B work commits");
+        assert_eq!(commits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            0,
+            "a format-change start must not clear the output"
+        );
     }
 }
