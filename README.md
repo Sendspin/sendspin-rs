@@ -119,7 +119,7 @@ cargo make verify
 cargo test
 
 # Run specific test
-cargo test test_sample_from_i16
+cargo test --test stream_decoder decodes_pcm24_known_samples -- --exact
 
 # Run with logging
 RUST_LOG=debug cargo test
