@@ -45,7 +45,7 @@ impl PlayerOutput for ManagerOutput {
     fn set_mute(&self, _: bool) -> Result<(), OutputError> {
         Ok(())
     }
-    fn set_static_delay(&self, _: u16) -> Result<(), OutputError> {
+    fn set_output_delay(&self, _: u16) -> Result<(), OutputError> {
         Ok(())
     }
 }
@@ -160,7 +160,7 @@ async fn expect_channels_close(conn: &mut sendspin::ManagedConnection) {
 async fn manager_role_session_handoff_and_displacement_fences_audio() {
     let (url, mut mgr) = manager(None).await;
     let mut peer_a = connect_peer(&url, "server-a", vec![]).await;
-    let conn_a = timeout(Duration::from_secs(5), mgr.next_connection())
+    let mut conn_a = timeout(Duration::from_secs(5), mgr.next_connection())
         .await
         .unwrap()
         .unwrap();
@@ -169,8 +169,23 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
     peer_a
         .writer
         .send(WsMessage::Text(
+            serde_json::json!({"type": "server/activate", "payload": {"activities": ["playback"]}})
+                .to_string()
+                .into(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), conn_a.messages.recv())
+            .await
+            .unwrap(),
+        Some(Message::ServerActivate(_))
+    ));
+    peer_a
+        .writer
+        .send(WsMessage::Text(
             serde_json::to_string(&Message::StreamStart(
                 sendspin::protocol::messages::StreamStart {
+                    server_transmitted: 1_000,
                     player: Some(sendspin::protocol::messages::StreamPlayerConfig {
                         codec: "pcm".into(),
                         sample_rate: 48_000,
@@ -188,6 +203,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .unwrap();
     let mut frame_a = vec![binary_types::PLAYER_AUDIO];
     frame_a.extend_from_slice(&11i64.to_be_bytes());
+    frame_a.extend_from_slice(&500u32.to_be_bytes());
     frame_a.extend_from_slice(&[0, 1, 0, 2]);
     peer_a
         .writer
@@ -253,6 +269,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .send(WsMessage::Text(
             serde_json::to_string(&Message::StreamStart(
                 sendspin::protocol::messages::StreamStart {
+                    server_transmitted: 1_000,
                     player: Some(sendspin::protocol::messages::StreamPlayerConfig {
                         codec: "pcm".into(),
                         sample_rate: 48_000,
@@ -270,6 +287,7 @@ async fn manager_role_session_handoff_and_displacement_fences_audio() {
         .unwrap();
     let mut frame_b = vec![binary_types::PLAYER_AUDIO];
     frame_b.extend_from_slice(&22i64.to_be_bytes());
+    frame_b.extend_from_slice(&500u32.to_be_bytes());
     frame_b.extend_from_slice(&[3, 4, 5, 6]);
     peer_b
         .writer
@@ -565,4 +583,112 @@ async fn test_stalled_handshake_is_reaped_and_frees_slot() {
     assert_eq!(conn.server_id, server_id("server-a"));
 
     drop(stalled);
+}
+
+async fn connect_metadata_peer(url: &str, name: &str, activities: Vec<Activity>) -> Peer {
+    let (ws, _) = connect_async(url).await.unwrap();
+    let (mut server, _) = TestServer::handshake_as(ws, name).await;
+    server
+        .activate_with(activities, vec!["metadata@v1".into()])
+        .await;
+    let (msg_tx, messages) = tokio::sync::mpsc::unbounded_channel();
+    let (writer, out_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(server.serve(msg_tx, out_rx));
+    Peer { messages, writer }
+}
+
+#[tokio::test]
+async fn managed_applied_state_is_fresh_after_displacement() {
+    let listener = ProtocolClientBuilder::builder()
+        .persistence(Arc::new(MemoryStore::default()))
+        .unpaired_access(true)
+        .name("Managed state".into())
+        .metadata()
+        .build()
+        .listen("127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut manager = ConnectionManager::new(listener);
+    let url = format!("ws://{}", manager.local_addr().unwrap());
+    let mut first = connect_metadata_peer(&url, "state-first", vec![]).await;
+    let mut old = timeout(Duration::from_secs(2), manager.next_connection())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(old.messages);
+    first
+        .writer
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "title": "first"}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    timeout(Duration::from_secs(2), old.server_state.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        old.server_state
+            .borrow_and_update()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("first")
+    );
+    let now = old.clock_sync.lock().clock().now_micros();
+    first
+        .writer
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": now + 300_000, "title": "must not leak"}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    let second = connect_metadata_peer(&url, "state-second", vec![Activity::Playback]).await;
+    assert_eq!(
+        expect_goodbye(&mut first).await,
+        GoodbyeReason::AnotherServer
+    );
+    let mut new = timeout(Duration::from_secs(2), manager.next_connection())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*new.server_state.borrow(), Default::default());
+    second
+        .writer
+        .send(
+            serde_json::json!({"type": "server/state", "payload": {
+        "metadata": {"timestamp": 0, "title": "second"}}})
+            .to_string()
+            .into(),
+        )
+        .unwrap();
+    timeout(Duration::from_secs(2), new.server_state.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while old.server_state.changed().await.is_ok() {
+            old.server_state.borrow_and_update();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*old.server_state.borrow(), Default::default());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        new.server_state
+            .borrow()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("second")
+    );
 }

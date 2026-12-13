@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::protocol::client::{Connection, ConnectionGuard, Controller, WsSender};
 use crate::protocol::listener::ProtocolListener;
 use crate::protocol::messages::{
-    Activity, GoodbyeReason, Message, PlayerState, ServerActivate, ServerHello,
+    Activity, GoodbyeReason, Message, PlayerStateUpdate, ServerActivate, ServerHello,
 };
 use crate::roles::{ArtworkReceiver, VisualizerReceiver};
 use crate::sync::ClockSync;
@@ -84,7 +84,11 @@ impl Default for ManagerConfig {
 /// these components and should drop unused role receivers to disable delivery;
 /// the manager retains the guard for `client/goodbye (another_server)` teardown.
 pub struct ManagedConnection {
+    #[doc = "Applied server role snapshots, reset and closed when this connection terminates."]
+    pub server_state:
+        tokio::sync::watch::Receiver<crate::protocol::server_state::AppliedServerState>,
     /// JSON protocol messages from the server.
+    #[doc = "Raw server/state receipt is not application; use server_state for scheduled snapshots."]
     pub messages: UnboundedReceiver<Message>,
     /// Player stream receiver. Attach it with [`PlayerReceiver::attach`] to an output
     /// to consume ordered events.
@@ -119,7 +123,10 @@ impl ManagedConnection {
     }
 
     /// See [`WsSender::exit_external_source`].
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         self.sender.exit_external_source(player).await
     }
 }
@@ -511,6 +518,7 @@ fn arbitrate(
     }
 
     let Connection {
+        server_state,
         messages,
         player,
         artwork,
@@ -534,6 +542,7 @@ fn arbitrate(
     // Receiver dropped means the manager handle is gone; the driver will
     // exit via its command channel shortly after.
     let _ = conn_tx.send(ManagedConnection {
+        server_state,
         messages,
         player,
         artwork,

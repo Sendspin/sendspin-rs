@@ -4,7 +4,7 @@
 use clap::Parser;
 use sendspin::protocol::messages::{GoodbyeReason, Message, RepeatMode};
 use sendspin::{MemoryStore, ProtocolClientBuilder};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::io::BufRead;
 
 /// Sendspin controller-only client
 #[derive(Parser, Debug)]
@@ -39,25 +39,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(conn.artwork);
     drop(conn.visualizer);
     let mut message_rx = conn.messages;
+    let mut applied = conn.server_state;
+    let state = applied.borrow_and_update().controller.clone();
+    println!("[STATE/APPLIED] {state:?}");
     let guard = conn.guard;
+    let mut state_open = true;
+    let mut messages_open = true;
 
     println!("Commands: play, pause, stop, next, prev, vol <0-100>, mute, unmute,");
     println!("          repeat <off|one|all>, shuffle, unshuffle, switch, quit");
 
-    let stdin = BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
+    let (line_tx, mut lines) = tokio::sync::mpsc::channel(8);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if line_tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
 
     loop {
         tokio::select! {
-            Some(msg) = message_rx.recv() => {
-                match msg {
-                    Message::ServerState(state) => println!("[STATE] {:?}", state),
-                    other => println!("[MSG] {:?}", other),
+            changed = applied.changed(), if state_open => match changed {
+                Ok(()) => {
+                    let state = applied.borrow_and_update().controller.clone();
+                    println!("[STATE/APPLIED] {state:?}");
                 }
-            }
-            line = lines.next_line() => {
-                let line = match line? {
-                    Some(l) => l,
+                Err(_) => state_open = false,
+            },
+            message = message_rx.recv(), if messages_open => match message {
+                Some(Message::ServerState(_)) => {}
+                Some(other) => println!("[MSG] {other:?}"),
+                None => messages_open = false,
+            },
+            line = lines.recv() => {
+                let line = match line {
+                    Some(l) => l?,
                     None => break,
                 };
                 let parts: Vec<&str> = line.split_whitespace().collect();
@@ -92,9 +109,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("[SENT] {}", line);
             }
         }
+        if !state_open && !messages_open {
+            println!("Connection closed");
+            break;
+        }
     }
 
-    guard.disconnect(GoodbyeReason::Shutdown).await?;
+    if state_open || messages_open {
+        guard.disconnect(GoodbyeReason::Shutdown).await?;
+    }
 
     Ok(())
 }

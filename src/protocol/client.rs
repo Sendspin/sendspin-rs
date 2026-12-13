@@ -6,15 +6,16 @@ use crate::error::Error;
 use crate::log_sampling::should_log_sample;
 use crate::protocol::activation::admit;
 use crate::protocol::messages::{
-    ArtworkFormatRequest, ClientCommand, ClientGoodbye, ClientHello, ClientState, ClientSyncState,
-    ClientTime, ControllerCommand, ControllerCommandType, GoodbyeReason, Message,
-    PlayerFormatRequest, PlayerState, RepeatMode, ServerActivate, ServerHello, ServerTime,
+    ArtworkFormatRequest, AudioFormatSpec, ClientCommand, ClientGoodbye, ClientHello, ClientState,
+    ClientStateUpdate, ClientSyncState, ClientTime, ControllerCommand, ControllerCommandType,
+    GoodbyeReason, Message, PlayerStateUpdate, RepeatMode, ServerActivate, ServerHello, ServerTime,
     StreamEnd, StreamRequestFormat, StreamStart, VisualizerDataType, VisualizerFormatRequest,
 };
 use crate::protocol::noise::{
     self, Decryptor, Encryptor, Identity, PskCategory, Session, HANDSHAKE_TIMEOUT,
     MESSAGE_TYPE_JSON,
 };
+use crate::protocol::server_state::{AppliedServerState, ServerStateScheduler};
 use crate::roles::{ArtworkReceiver, VisualizerReceiver};
 use crate::sync::clock::max_error;
 use crate::sync::raw_clock::Clock;
@@ -56,18 +57,24 @@ async fn writer_task<S>(
     mut rx: UnboundedReceiver<WriteCommand>,
     mut encryptor: Encryptor,
     activation: watch::Receiver<ServerActivate>,
+    reported: crate::protocol::routing::Reported,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut artwork = None;
+    // `available` is required on every `client/state`, so reactivating the
+    // artwork role must resend the last reported availability alongside the
+    // retained artwork object.
+    let mut available = None;
     while let Some(cmd) = rx.recv().await {
         match cmd {
             WriteCommand::ReportArtwork => {
                 if !activation.borrow().is_active(ARTWORK_V1) {
                     continue;
                 }
-                if let Some(artwork) = artwork.clone() {
+                if let (Some(artwork), Some(available)) = (artwork.clone(), available) {
                     let msg = Message::ClientState(ClientState {
+                        available,
                         artwork: Some(artwork),
                         ..Default::default()
                     });
@@ -81,6 +88,7 @@ async fn writer_task<S>(
             }
             WriteCommand::Send { msg, ack } => {
                 if let Message::ClientState(state) = msg.as_ref() {
+                    available = Some(state.available);
                     if let Some(update) = &state.artwork {
                         artwork = Some(update.clone());
                     }
@@ -91,6 +99,13 @@ async fn writer_task<S>(
                     continue;
                 };
                 let result = noise::send_encrypted(&mut sink, &mut encryptor, &msg).await;
+                // Only a state that reached the wire may govern which server
+                // commands are honored; failed or unsent reports change nothing.
+                if result.is_ok() {
+                    if let Message::ClientState(state) = &msg {
+                        reported.lock().note_written(state);
+                    }
+                }
                 let failed = result.is_err();
                 // Ignore SendError: the caller may have dropped its receiver.
                 let _ = ack.send(result);
@@ -124,8 +139,9 @@ fn strip_inactive_roles(msg: Message, activation: &ServerActivate) -> Option<Mes
             if !activation.is_active(ARTWORK_V1) {
                 state.artwork = None;
             }
-            (state.state.is_some() || state.player.is_some() || state.artwork.is_some())
-                .then_some(Message::ClientState(state))
+            // `available` is required on every message, so a `client/state`
+            // with all role objects stripped still carries meaningful data.
+            Some(Message::ClientState(state))
         }
         other => Some(other),
     }
@@ -150,7 +166,10 @@ where
 /// Drop role receivers the application does not consume to disable delivery and
 /// avoid unread buffering; retain `guard` until shutdown.
 pub struct Connection {
+    #[doc = "Applied role snapshots. Raw server/state messages may describe future state instead."]
+    pub server_state: watch::Receiver<AppliedServerState>,
     /// Protocol messages from the server
+    #[doc = "Raw server/state receipt is not application; use server_state for scheduled snapshots."]
     pub messages: UnboundedReceiver<Message>,
     /// Player stream receiver. Attach it with [`PlayerReceiver::attach`] to an output
     /// to consume ordered events.
@@ -256,20 +275,36 @@ pub struct WsSender {
     /// / `stream/end`, so a consumer that reacts to those messages already
     /// observes the settled state.
     stream_state: Arc<StreamState>,
+    /// Mirror of the last reported `client/state`, used to turn local updates
+    /// into complete messages when no automatic state reporter is running.
+    /// With a reporter, the reporter owns the retained state instead.
+    retained_state: Arc<Mutex<ClientState>>,
+    /// Formats advertised in `player_v1_support.supported_formats`, used to
+    /// validate [`Self::set_player_format`] preferences. Empty when the
+    /// client has no player role.
+    player_formats: Arc<Vec<crate::protocol::messages::AudioFormatSpec>>,
 }
 
 impl WsSender {
     /// Send a message to the server.
+    ///
+    /// A `client/state` merges into the retained snapshot: availability and
+    /// each included role object replace what was last reported, and every
+    /// emitted message carries `available` and complete role objects.
     pub async fn send_message(&self, msg: Message) -> Result<(), Error> {
         match msg {
             Message::ClientState(state) => {
                 let Some(reporter) = &self.reporter else {
+                    crate::protocol::state_reporter::note_sent(
+                        &mut self.retained_state.lock(),
+                        &state,
+                    );
                     return self.send_raw(Message::ClientState(state)).await;
                 };
                 let (ack, result) = tokio::sync::oneshot::channel();
                 reporter
                     .send(crate::protocol::state_reporter::Command::State {
-                        state,
+                        update: state.into(),
                         boundary_applied_controls: self.controls.borrow().clone(),
                         ack,
                     })
@@ -280,6 +315,34 @@ impl WsSender {
             }
             message => self.send_raw(message).await,
         }
+    }
+
+    /// Send a local `client/state` update through the state reporter,
+    /// or merge it into the retained snapshot in manual-reporting mode.
+    async fn send_state_update(&self, update: ClientStateUpdate) -> Result<(), Error> {
+        let Some(reporter) = &self.reporter else {
+            let state = {
+                let mut retained = self.retained_state.lock();
+                let artwork = update.artwork.clone();
+                crate::protocol::state_reporter::apply_update(&mut retained, update);
+                ClientState {
+                    artwork,
+                    ..retained.clone()
+                }
+            };
+            return self.send_raw(Message::ClientState(state)).await;
+        };
+        let (ack, result) = tokio::sync::oneshot::channel();
+        reporter
+            .send(crate::protocol::state_reporter::Command::State {
+                update,
+                boundary_applied_controls: self.controls.borrow().clone(),
+                ack,
+            })
+            .map_err(|_| Error::WebSocket("connection closed".to_string()))?;
+        result
+            .await
+            .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
     async fn send_raw(&self, msg: Message) -> Result<(), Error> {
@@ -300,63 +363,28 @@ impl WsSender {
             .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
-    /// Send a top-level client synchronization state update through the state reporter.
+    /// Report a change in this client's availability through the state reporter.
+    ///
+    /// [`ClientSyncState::Synchronized`] reports `available: true` and
+    /// [`ClientSyncState::ExternalSource`] reports `available: false`.
     pub async fn send_sync_state(&self, state: ClientSyncState) -> Result<(), Error> {
-        let Some(reporter) = &self.reporter else {
-            return self
-                .send_message(Message::ClientState(ClientState {
-                    artwork: None,
-                    state: Some(state),
-                    player: None,
-                }))
-                .await;
-        };
-        let (ack, result) = tokio::sync::oneshot::channel();
-        reporter
-            .send(crate::protocol::state_reporter::Command::State {
-                state: ClientState {
-                    artwork: None,
-                    state: Some(state),
-                    player: None,
-                },
-                boundary_applied_controls: self.controls.borrow().clone(),
-                ack,
-            })
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?;
-        result
-            .await
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?
+        self.send_state_update(ClientStateUpdate {
+            available: Some(state == ClientSyncState::Synchronized),
+            ..ClientStateUpdate::default()
+        })
+        .await
     }
 
-    /// Send a partial player state update, merging it into the retained state.
+    /// Send a partial player state update, merging it into the retained snapshot.
     ///
-    /// With automatic reporting, later reports take volume, mute, and static delay
+    /// With automatic reporting, later reports take volume, mute, and output delay
     /// from the session controls, so change those through `PlayerSession::update_controls`.
-    pub async fn set_player_state(&self, player: PlayerState) -> Result<(), Error> {
-        let Some(reporter) = &self.reporter else {
-            return self
-                .send_message(Message::ClientState(ClientState {
-                    artwork: None,
-                    state: None,
-                    player: Some(player),
-                }))
-                .await;
-        };
-        let (ack, result) = tokio::sync::oneshot::channel();
-        reporter
-            .send(crate::protocol::state_reporter::Command::State {
-                state: ClientState {
-                    artwork: None,
-                    state: None,
-                    player: Some(player),
-                },
-                boundary_applied_controls: self.controls.borrow().clone(),
-                ack,
-            })
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?;
-        result
-            .await
-            .map_err(|_| Error::WebSocket("connection closed".to_string()))?
+    pub async fn set_player_state(&self, player: PlayerStateUpdate) -> Result<(), Error> {
+        self.send_state_update(ClientStateUpdate {
+            player: Some(player),
+            ..ClientStateUpdate::default()
+        })
+        .await
     }
 
     /// Tell the server this client is temporarily owned by another audio source.
@@ -376,22 +404,25 @@ impl WsSender {
             .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
-    /// Tell the server this client's clock filter has converged enough to resume
-    /// synchronized playback scheduling.
+    /// Tell the server this client is available for Sendspin playback again
+    /// after an external source released the device.
     ///
-    /// Apply volume, mute, or static delay that changed while the external source
+    /// Apply volume, mute, or output delay that changed while the external source
     /// owned the device through [`PlayerSession::update_controls`](crate::audio::PlayerSession::update_controls)
     /// first, since automatic reports take these fields from the session controls.
     /// Hardware/OS mixer changes must be read through platform APIs; this library
     /// only tracks its own software [`GainControl`](crate::audio::GainControl).
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         let Some(reporter) = &self.reporter else {
             return self
-                .send_message(Message::ClientState(ClientState {
-                    artwork: None,
-                    state: Some(ClientSyncState::Synchronized),
+                .send_state_update(ClientStateUpdate {
+                    available: Some(true),
                     player,
-                }))
+                    ..ClientStateUpdate::default()
+                })
                 .await;
         };
         let (ack, result) = tokio::sync::oneshot::channel();
@@ -408,39 +439,24 @@ impl WsSender {
             .map_err(|_| Error::WebSocket("connection closed".to_string()))?
     }
 
-    /// Request a change to the active stream format.
+    /// Request changes to active artwork and/or visualizer stream formats.
     ///
-    /// Sendspin servers may use this advisory message to switch codecs,
-    /// sample rates, artwork dimensions, or other stream properties in
-    /// response to changing network, CPU, or display conditions. Fields left
-    /// as `None` are unconstrained by the client.
+    /// Transitional API retained for the roles not yet migrated in RC1:
+    /// player format selection moved to the `format` preference in
+    /// `client/state` — use [`Self::set_player_format`] instead, which works
+    /// with or without an active stream.
     ///
-    /// A requested component is rejected unless that role's stream is currently
-    /// active (between its `stream/start` and `stream/end`): there is nothing to
+    /// Each supplied component must have a corresponding active stream
+    /// (between its `stream/start` and `stream/end`): there is nothing to
     /// renegotiate for a role the server is not streaming.
-    pub async fn request_stream_format(
-        &self,
-        player: Option<PlayerFormatRequest>,
-        artwork: Option<ArtworkFormatRequest>,
-    ) -> Result<(), Error> {
-        self.request_stream_formats(player, artwork, None).await
-    }
-
-    /// Request changes to any combination of active stream formats.
-    ///
-    /// Each supplied component must have a corresponding active stream. The
-    /// existing [`Self::request_stream_format`] method remains available for
-    /// player/artwork-only callers.
     pub async fn request_stream_formats(
         &self,
-        player: Option<PlayerFormatRequest>,
         artwork: Option<ArtworkFormatRequest>,
         visualizer: Option<VisualizerFormatRequest>,
     ) -> Result<(), Error> {
-        if player.is_none() && artwork.is_none() && visualizer.is_none() {
+        if artwork.is_none() && visualizer.is_none() {
             return Err(Error::Protocol(
-                "stream/request-format requires a player, artwork, or visualizer request"
-                    .to_string(),
+                "stream/request-format requires an artwork or visualizer request".to_string(),
             ));
         }
 
@@ -448,12 +464,6 @@ impl WsSender {
             request
                 .validate()
                 .map_err(|message| Error::Protocol(message.to_string()))?;
-        }
-
-        if player.is_some() && !self.stream_state.is_player_active() {
-            return Err(Error::Protocol(
-                "stream/request-format requires an active player stream".to_string(),
-            ));
         }
 
         if artwork.is_some() && !self.stream_state.is_artwork_active() {
@@ -469,21 +479,15 @@ impl WsSender {
         }
 
         self.send_message(Message::StreamRequestFormat(StreamRequestFormat {
-            player,
             artwork,
             visualizer,
         }))
         .await
     }
 
-    /// Request a change to the active player/audio stream format.
-    pub async fn request_player_format(&self, player: PlayerFormatRequest) -> Result<(), Error> {
-        self.request_stream_format(Some(player), None).await
-    }
-
     /// Request a change to an active artwork stream format.
     pub async fn request_artwork_format(&self, artwork: ArtworkFormatRequest) -> Result<(), Error> {
-        self.request_stream_format(None, Some(artwork)).await
+        self.request_stream_formats(Some(artwork), None).await
     }
 
     /// Request a change to an active visualizer stream format.
@@ -491,8 +495,48 @@ impl WsSender {
         &self,
         visualizer: VisualizerFormatRequest,
     ) -> Result<(), Error> {
-        self.request_stream_formats(None, None, Some(visualizer))
-            .await
+        self.request_stream_formats(None, Some(visualizer)).await
+    }
+
+    /// Set the player's preferred stream format and report it in `client/state`.
+    ///
+    /// The preference must exactly match one of the formats advertised in
+    /// `supported_formats` (`bit_depth` ignored for opus). It applies to the
+    /// next `stream/start`; when a stream is already active the server
+    /// re-derives the format and restarts the stream if it changed. Use
+    /// [`Self::clear_player_format`] to return to the server's default
+    /// format selection.
+    pub async fn set_player_format(&self, format: AudioFormatSpec) -> Result<(), Error> {
+        if self.player_formats.is_empty() {
+            return Err(Error::Protocol(
+                "set_player_format requires a configured player role".to_string(),
+            ));
+        }
+        if !self
+            .player_formats
+            .iter()
+            .any(|advertised| crate::protocol::client_builder::format_matches(&format, advertised))
+        {
+            return Err(Error::Protocol(
+                "player format preference must be one of the advertised supported_formats"
+                    .to_string(),
+            ));
+        }
+        self.set_player_state(PlayerStateUpdate {
+            format: Some(crate::protocol::messages::FormatUpdate::Set(format)),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Clear the player's format preference, returning to the server's
+    /// default format selection, and report it in `client/state`.
+    pub async fn clear_player_format(&self) -> Result<(), Error> {
+        self.set_player_state(PlayerStateUpdate {
+            format: Some(crate::protocol::messages::FormatUpdate::Clear),
+            ..Default::default()
+        })
+        .await
     }
 
     fn send_goodbye(
@@ -521,10 +565,9 @@ impl WsSender {
         };
         let (ack, _) = oneshot::channel();
         let _ = reporter.send(crate::protocol::state_reporter::Command::State {
-            state: ClientState {
-                artwork: None,
-                state: None,
-                player: Some(PlayerState::default()),
+            update: ClientStateUpdate {
+                player: Some(PlayerStateUpdate::default()),
+                ..ClientStateUpdate::default()
             },
             boundary_applied_controls: self.controls.borrow().clone(),
             ack,
@@ -724,6 +767,12 @@ pub mod binary_types {
 pub struct AudioChunk {
     /// Server timestamp in microseconds
     pub timestamp: i64,
+    /// Microseconds from the server's transmission of this chunk to
+    /// `timestamp`. Saturates: `0` means the server sent at or after
+    /// `timestamp`, `u32::MAX` means the lead overflowed the field — use
+    /// [`Self::delay_sample`] instead of reading this raw for delay
+    /// measurement. `send_ahead` never affects playback timing.
+    pub send_ahead: u32,
     /// Raw audio data bytes
     pub data: Arc<[u8]>,
 }
@@ -731,9 +780,9 @@ pub struct AudioChunk {
 impl AudioChunk {
     /// Parse from WebSocket binary frame (type 4 = player audio)
     pub fn from_bytes(frame: &[u8]) -> Result<Self, Error> {
-        if frame.len() < 9 {
+        if frame.len() < 13 {
             return Err(Error::Protocol(format!(
-                "Audio chunk too short: got {} bytes, need at least 9",
+                "Audio chunk too short: got {} bytes, need at least 13",
                 frame.len()
             )));
         }
@@ -750,10 +799,26 @@ impl AudioChunk {
         let timestamp = i64::from_be_bytes([
             frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7], frame[8],
         ]);
+        let send_ahead = u32::from_be_bytes([frame[9], frame[10], frame[11], frame[12]]);
 
-        let data = Arc::from(&frame[9..]);
+        let data = Arc::from(&frame[13..]);
 
-        Ok(Self { timestamp, data })
+        Ok(Self {
+            timestamp,
+            send_ahead,
+            data,
+        })
+    }
+
+    /// The measured send-ahead lead for arrival-delay sampling, or `None`
+    /// when the field saturated. Per spec, `0` (sent at or after
+    /// `timestamp`) and `u32::MAX` (lead overflow) both report that no lead
+    /// was measured and MUST NOT be used as delay samples.
+    pub fn delay_sample(&self) -> Option<u32> {
+        match self.send_ahead {
+            0 | u32::MAX => None,
+            lead => Some(lead),
+        }
     }
 }
 
@@ -1001,6 +1066,7 @@ async fn time_sync(
 
 /// WebSocket client for Sendspin protocol
 pub struct ProtocolClient {
+    server_state: watch::Receiver<AppliedServerState>,
     out_tx: UnboundedSender<WriteCommand>,
     player: PlayerReceiver,
     artwork: ArtworkReceiver,
@@ -1120,7 +1186,10 @@ impl Connection {
     }
 
     /// See [`WsSender::exit_external_source`].
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         self.sender.exit_external_source(player).await
     }
 }
@@ -1157,6 +1226,13 @@ impl ProtocolClient {
             automatic_player_state,
         } = params;
         let unpaired_access = hello.unpaired_access.enabled;
+        let player_formats = Arc::new(
+            hello
+                .player_v1_support
+                .as_ref()
+                .map(|support| support.supported_formats.clone())
+                .unwrap_or_default(),
+        );
         let (mut write, mut read) = ws_stream.split();
 
         // Setup messages go directly on the sink rather than through the
@@ -1209,14 +1285,19 @@ impl ProtocolClient {
                 .as_ref()
                 .and_then(|p| p.muted)
                 .unwrap_or(false),
-            static_delay_ms: initial_state
+            output_delay_ms: initial_state
                 .player
                 .as_ref()
-                .and_then(|p| p.static_delay_ms)
+                .map(|p| p.output_delay_ms)
                 .unwrap_or(0),
-        };
+        }
+        .normalized();
+        let reported: crate::protocol::routing::Reported = Default::default();
         let (sinks, player, artwork, visualizer, message_rx) =
-            crate::protocol::routing::ReceiveSinks::channel(initial_controls);
+            crate::protocol::routing::ReceiveSinks::channel(
+                initial_controls,
+                Arc::clone(&reported),
+            );
         let controls = player.controls();
         let (report_tx, report_rx) = unbounded_channel();
         let clock_sync = Arc::new(Mutex::new(ClockSync::new(Arc::clone(&clock))));
@@ -1227,13 +1308,24 @@ impl ProtocolClient {
                 .then_some(report_tx),
             controls: controls.clone(),
             stream_state: Arc::clone(&stream_state),
+            retained_state: Arc::new(Mutex::new(initial_state.clone())),
+            player_formats,
         };
 
-        let writer_handle =
-            tokio::spawn(writer_task(write, out_rx, encryptor, activation_rx.clone()));
+        let writer_handle = tokio::spawn(writer_task(
+            write,
+            out_rx,
+            encryptor,
+            activation_rx.clone(),
+            reported,
+        ));
         let (synced_tx, synced_rx) = oneshot::channel();
         let (time_reply_tx, time_reply_rx) = unbounded_channel();
+        let (applied_tx, applied_rx) = watch::channel(AppliedServerState::default());
         let router = Router {
+            scheduler: ServerStateScheduler::new(),
+            applied: applied_tx,
+            clock_sync: Arc::clone(&clock_sync),
             decryptor,
             sinks,
             time_replies: time_reply_tx,
@@ -1294,6 +1386,7 @@ impl ProtocolClient {
         }
 
         Ok(Self {
+            server_state: applied_rx,
             out_tx,
             player,
             artwork,
@@ -1322,18 +1415,25 @@ impl ProtocolClient {
             reporter: self.guard.sender.reporter.clone(),
             controls: self.guard.sender.controls.clone(),
             stream_state: Arc::clone(&self.stream_state),
+            retained_state: Arc::clone(&self.guard.sender.retained_state),
+            player_formats: Arc::clone(&self.guard.sender.player_formats),
         }
         .enter_external_source()
         .await
     }
 
     /// See [`WsSender::exit_external_source`].
-    pub async fn exit_external_source(&self, player: Option<PlayerState>) -> Result<(), Error> {
+    pub async fn exit_external_source(
+        &self,
+        player: Option<PlayerStateUpdate>,
+    ) -> Result<(), Error> {
         WsSender {
             tx: self.out_tx.clone(),
             reporter: self.guard.sender.reporter.clone(),
             controls: self.guard.sender.controls.clone(),
             stream_state: Arc::clone(&self.stream_state),
+            retained_state: Arc::clone(&self.guard.sender.retained_state),
+            player_formats: Arc::clone(&self.guard.sender.player_formats),
         }
         .exit_external_source(player)
         .await
@@ -1359,6 +1459,12 @@ impl ProtocolClient {
         &self.first_activation
     }
 
+    #[doc = "Subscribe to library-applied snapshots, not raw (possibly future-dated) server/state messages."]
+    #[doc = "The watch resets to empty and closes on connection termination; reconnects use a fresh watch."]
+    pub fn server_state(&self) -> watch::Receiver<AppliedServerState> {
+        self.server_state.clone()
+    }
+
     /// Split into separate receivers for concurrent processing.
     ///
     /// This allows using `tokio::select!` to process messages and binary
@@ -1370,12 +1476,15 @@ impl ProtocolClient {
             reporter: self.guard.sender.reporter.clone(),
             controls: self.guard.sender.controls.clone(),
             stream_state: self.stream_state,
+            retained_state: Arc::clone(&self.guard.sender.retained_state),
+            player_formats: Arc::clone(&self.guard.sender.player_formats),
         };
         let controller = Controller {
             sender: sender.clone(),
             activation: self.activation,
         };
         Connection {
+            server_state: self.server_state,
             messages: self.message_rx,
             player: self.player,
             artwork: self.artwork,
@@ -1394,6 +1503,9 @@ impl ProtocolClient {
 /// Reads the server's messages, decrypting them and applying protocol state
 /// before handing them to the role sinks.
 struct Router {
+    scheduler: ServerStateScheduler,
+    applied: watch::Sender<AppliedServerState>,
+    clock_sync: Arc<Mutex<ClockSync>>,
     decryptor: Decryptor,
     sinks: crate::protocol::routing::ReceiveSinks,
     time_replies: UnboundedSender<(ServerTime, i64)>,
@@ -1405,7 +1517,39 @@ struct Router {
     sender: WsSender,
 }
 
+impl Drop for Router {
+    fn drop(&mut self) {
+        self.applied.send_replace(AppliedServerState::default());
+        self.sinks.close();
+    }
+}
+
 impl Router {
+    fn publish_state(&self) {
+        let applied = self.scheduler.applied();
+        self.applied.send_if_modified(|current| {
+            if *current == applied {
+                return false;
+            }
+            *current = applied;
+            true
+        });
+    }
+
+    fn refresh_state(&mut self) {
+        let now = self.clock.now_micros();
+        let promoted = {
+            let sync = self.clock_sync.lock();
+            self.scheduler.retranslate_pending(
+                |timestamp| sync.server_to_client_best_estimate_micros(timestamp),
+                now,
+            )
+        };
+        if promoted.any() {
+            self.publish_state();
+        }
+    }
+
     async fn run<S>(mut self, mut read: SplitStream<WebSocketStream<S>>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1413,7 +1557,30 @@ impl Router {
         let mut audio_chunk_count = 0u64;
         let mut visualizer_chunk_count = 0u64;
 
-        while let Some(msg) = read.next().await {
+        let mut estimates = self.clock_sync.lock().subscribe_estimates();
+        loop {
+            self.refresh_state();
+            let delay =
+                self.scheduler.next_deadline_micros().map(|deadline| {
+                    Duration::from_micros(
+                        deadline.saturating_sub(self.clock.now_micros()).max(0) as u64
+                    )
+                });
+            let msg = tokio::select! {
+                update = estimates.changed() => {
+                    if update.is_err() {
+                        estimates = self.clock_sync.lock().subscribe_estimates();
+                    }
+                    continue;
+                }
+                () = async {
+                    match delay {
+                        Some(delay) => tokio::time::sleep(delay).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => continue,
+                msg = read.next() => match msg { Some(msg) => msg, None => break },
+            };
             let data = match msg {
                 Ok(WsMessage::Binary(data)) => data,
                 Ok(WsMessage::Text(_)) => {
@@ -1500,6 +1667,15 @@ impl Router {
                     log::warn!("Received unknown binary type: {}", type_id);
                 }
                 Err(e) => {
+                    // A recognized-type frame shorter than its header is a
+                    // protocol error the spec requires closing on (player
+                    // audio below 13 bytes). Artwork/visualizer failures
+                    // stay non-fatal.
+                    if plaintext[0] == binary_types::PLAYER_AUDIO {
+                        log::warn!("Closing the connection on malformed audio frame: {}", e);
+                        self.sender.close();
+                        break;
+                    }
                     log::warn!("Failed to parse binary frame: {}", e);
                 }
             }
@@ -1508,9 +1684,133 @@ impl Router {
         log::debug!("Message router: WebSocket stream ended");
     }
 
+    fn prepare_server_message(
+        &self,
+        message: &mut serde_json::Value,
+    ) -> Result<bool, &'static str> {
+        use crate::protocol::messages::{Activity, PlayerStateCommand};
+        use serde_json::Value;
+
+        fn outside(value: &Value, min: f64, max: f64) -> bool {
+            value.as_number().is_some_and(|number| {
+                number.as_f64().map_or_else(
+                    || number.to_string().starts_with('-') || max.is_finite(),
+                    |n| n < min || n > max,
+                )
+            })
+        }
+
+        let (kind, roles): (_, &[(&str, &str)]) = match message["type"].as_str() {
+            Some("server/state") => (
+                "server/state",
+                &[
+                    ("metadata", "metadata@v1"),
+                    ("controller", "controller@v1"),
+                    ("color", "color@v1"),
+                ],
+            ),
+            Some("server/command") => ("server/command", &[("player", PLAYER_V1)]),
+            Some("stream/start") => ("stream/start", &[("player", PLAYER_V1)]),
+            _ => return Ok(true),
+        };
+        let Some(payload) = message.get_mut("payload").and_then(Value::as_object_mut) else {
+            return Ok(true);
+        };
+        let activation = self.activation.borrow();
+        for &(key, role) in roles {
+            if !activation.is_active(role)
+                || (kind == "stream/start" && !activation.activities.contains(&Activity::Playback))
+            {
+                payload.remove(key);
+            }
+        }
+        match kind {
+            "server/state" => {
+                if let Some(metadata) = payload.get("metadata") {
+                    for field in ["title", "artist", "album_artist", "album", "artwork_url"] {
+                        let limit = if field == "artwork_url" { 2048 } else { 255 };
+                        if metadata[field].as_str().is_some_and(|s| s.len() > limit) {
+                            return Err(field);
+                        }
+                    }
+                    if outside(&metadata["track"], 1.0, f64::INFINITY) {
+                        return Err("metadata.track");
+                    }
+                }
+                if payload
+                    .get("controller")
+                    .is_some_and(|c| outside(&c["volume"], 0.0, 100.0))
+                {
+                    return Err("controller.volume");
+                }
+                if let Some(color) = payload.get("color") {
+                    for field in [
+                        "background_dark",
+                        "background_light",
+                        "primary",
+                        "accent",
+                        "on_dark",
+                        "on_light",
+                    ] {
+                        if color[field].as_array().is_some_and(|rgb| {
+                            rgb.len() != 3 || rgb.iter().any(|v| outside(v, 0.0, 255.0))
+                        }) {
+                            return Err(field);
+                        }
+                    }
+                }
+            }
+            "server/command" => {
+                if let Some(player) = payload.get("player") {
+                    let required = match player["command"].as_str() {
+                        Some("volume") => PlayerStateCommand::Volume,
+                        Some("mute") => PlayerStateCommand::Mute,
+                        Some("set_output_delay") => PlayerStateCommand::SetOutputDelay,
+                        _ => return Ok(true),
+                    };
+                    if !self.sinks.supports_player_command(required) {
+                        return Ok(false);
+                    }
+                    if outside(&player["volume"], 0.0, 100.0) {
+                        return Err("player.volume");
+                    }
+                    if outside(&player["output_delay_ms"], 0.0, 5000.0) {
+                        return Err("player.output_delay_ms");
+                    }
+                }
+            }
+            "stream/start" => {
+                if let Some(player) = payload.get("player") {
+                    let max = if player["codec"] == "opus" { 2.0 } else { 8.0 };
+                    if outside(&player["channels"], 1.0, max) {
+                        return Err("player.channels");
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(true)
+    }
+
     /// Handle one JSON message. Returns `false` when the connection is closing.
     fn handle_json(&mut self, json: &[u8], arrival: i64) -> bool {
-        let msg = match serde_json::from_slice::<Message>(json) {
+        let mut value = match serde_json::from_slice::<serde_json::Value>(json) {
+            Ok(value) => value,
+            Err(e) => {
+                log::warn!("Failed to parse message: {e}");
+                return true;
+            }
+        };
+        match self.prepare_server_message(&mut value) {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(field) => {
+                log::warn!("Closing the connection: out-of-range server field {field}");
+                self.sender.close();
+                return false;
+            }
+        }
+        let msg = match serde_json::from_value::<Message>(value) {
             Ok(msg) => msg,
             Err(e) => {
                 log::warn!(
@@ -1537,6 +1837,18 @@ impl Router {
                 // consumer reacting to this stream/start or stream/end sees
                 // current state.
                 match &msg {
+                    Message::ServerState(state) => {
+                        self.refresh_state();
+                        {
+                            let sync = self.clock_sync.lock();
+                            self.scheduler.ingest(
+                                state.clone(),
+                                |timestamp| sync.server_to_client_best_estimate_micros(timestamp),
+                                self.clock.now_micros(),
+                            );
+                        }
+                        self.publish_state();
+                    }
                     Message::StreamStart(start) => self.stream_state.note_stream_start(start),
                     Message::StreamEnd(end) => self.stream_state.note_stream_end(end),
                     _ => {}
@@ -1590,6 +1902,8 @@ impl Router {
         }
         let player_added = next.is_active(PLAYER_V1) && !current.is_active(PLAYER_V1);
         let artwork_added = next.is_active(ARTWORK_V1) && !current.is_active(ARTWORK_V1);
+        self.scheduler.retain_active(&next);
+        self.publish_state();
         self.activation.send_replace(next.clone());
         if artwork_added {
             let _ = self.sender.tx.send(WriteCommand::ReportArtwork);
@@ -1634,17 +1948,16 @@ mod tests {
         };
         assert_eq!(filtered.artwork, state.artwork);
         activation.active_roles = Some(vec![PLAYER_V1.into()]);
-        assert!(strip_inactive_roles(Message::ClientState(state.clone()), &activation).is_none());
-        let Some(Message::ClientState(filtered)) = strip_inactive_roles(
-            Message::ClientState(ClientState {
-                state: Some(ClientSyncState::Synchronized),
-                ..state
-            }),
-            &activation,
-        ) else {
-            panic!("client-level state was dropped");
+        // Every role object is stripped, but `available` still makes the
+        // message meaningful to send.
+        let Some(Message::ClientState(filtered)) =
+            strip_inactive_roles(Message::ClientState(state.clone()), &activation)
+        else {
+            panic!("availability-only state was dropped");
         };
+        assert!(filtered.player.is_none());
         assert!(filtered.artwork.is_none());
+        assert!(filtered.available);
     }
 
     struct FakeClock(AtomicI64);
@@ -1662,17 +1975,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_retranslates_on_first_clock_estimate_with_idle_socket() {
+        let (left, right) = duplex(8192);
+        let mut server = WebSocketStream::from_raw_socket(left, Role::Server, None).await;
+        let client = WebSocketStream::from_raw_socket(right, Role::Client, None).await;
+        let (_, read) = client.split();
+        let (sinks, player, artwork, visualizer, mut messages) =
+            crate::protocol::routing::ReceiveSinks::channel(
+                AppliedControls {
+                    volume: 50,
+                    muted: false,
+                    output_delay_ms: 0,
+                },
+                Default::default(),
+            );
+        let controls = player.controls();
+        drop((player, artwork, visualizer));
+        let (mut encryptor, decryptor) = noise::test_session_pair();
+        let raw = Arc::new(FakeClock::new(1_000));
+        let clock: Arc<dyn Clock> = raw.clone();
+        let clock_sync = Arc::new(Mutex::new(ClockSync::new(Arc::clone(&clock))));
+        let (applied, mut state) = watch::channel(AppliedServerState::default());
+        let stream_state = Arc::new(StreamState::default());
+        let (tx, _rx) = unbounded_channel();
+        let router = Router {
+            scheduler: ServerStateScheduler::new(),
+            applied,
+            clock_sync: Arc::clone(&clock_sync),
+            decryptor,
+            sinks,
+            time_replies: unbounded_channel().0,
+            clock,
+            stream_state: Arc::clone(&stream_state),
+            activation: watch::channel(ServerActivate {
+                activities: vec![],
+                active_roles: Some(vec!["metadata@v1".into(), "color@v1".into()]),
+            })
+            .0,
+            psk_category: PskCategory::Sentinel,
+            unpaired_access: true,
+            sender: WsSender {
+                tx,
+                reporter: None,
+                controls,
+                stream_state,
+                retained_state: Arc::new(Mutex::new(ClientState::default())),
+                player_formats: Arc::new(Vec::new()),
+            },
+        };
+        let task = tokio::spawn(router.run(read));
+        let message: Message =
+            serde_json::from_value(serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 1_000_000, "title": "scheduled"},
+            "color": {"timestamp": 1_000_000, "primary": [1, 2, 3]}}}))
+            .unwrap();
+        for frame in encryptor.seal_json(&message).unwrap() {
+            server.send(WsMessage::Binary(frame.into())).await.unwrap();
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .unwrap(),
+            Some(Message::ServerState(_))
+        ));
+        assert_eq!(*state.borrow(), AppliedServerState::default());
+        assert!(clock_sync.lock().update(900, 1_000_910, 1_000_910, 920));
+        assert!(!clock_sync.lock().is_synchronized());
+        tokio::time::timeout(Duration::from_secs(2), state.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.borrow().metadata.as_ref().unwrap().title.as_deref(),
+            Some("scheduled")
+        );
+        assert_eq!(
+            state.borrow().color.as_ref().unwrap().primary,
+            Some([1, 2, 3])
+        );
+        let message: Message =
+            serde_json::from_value(serde_json::json!({"type": "server/state", "payload": {
+            "metadata": {"timestamp": 1_001_500},
+            "color": {"timestamp": 1_002_500, "primary": [4, 5, 6]}}}))
+            .unwrap();
+        for frame in encryptor.seal_json(&message).unwrap() {
+            server.send(WsMessage::Binary(frame.into())).await.unwrap();
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .unwrap(),
+            Some(Message::ServerState(_))
+        ));
+        raw.0.store(2_000, Ordering::Relaxed);
+        assert!(clock_sync.lock().update(1_900, 1_001_910, 1_001_910, 1_920));
+        tokio::time::timeout(Duration::from_secs(2), state.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state.borrow().metadata.as_ref().unwrap().title.is_none());
+        assert_eq!(
+            state.borrow().color.as_ref().unwrap().primary,
+            Some([1, 2, 3])
+        );
+        raw.0.store(3_000, Ordering::Relaxed);
+        assert!(clock_sync.lock().update(2_900, 1_002_910, 1_002_910, 2_920));
+        tokio::time::timeout(Duration::from_secs(2), state.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.borrow().color.as_ref().unwrap().primary,
+            Some([4, 5, 6])
+        );
+        server.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*state.borrow(), AppliedServerState::default());
+    }
+
+    #[tokio::test]
     async fn router_consumes_server_time_after_all_endpoints_are_dropped() {
         let (left, right) = duplex(4096);
         let mut server = WebSocketStream::from_raw_socket(left, Role::Server, None).await;
         let client = WebSocketStream::from_raw_socket(right, Role::Client, None).await;
         let (_, read) = client.split();
         let (sinks, player, artwork, visualizer, messages) =
-            crate::protocol::routing::ReceiveSinks::channel(AppliedControls {
-                volume: 100,
-                muted: false,
-                static_delay_ms: 0,
-            });
+            crate::protocol::routing::ReceiveSinks::channel(
+                AppliedControls {
+                    volume: 100,
+                    muted: false,
+                    output_delay_ms: 0,
+                },
+                Default::default(),
+            );
         drop(player);
         drop(artwork);
         drop(visualizer);
@@ -1684,6 +2122,9 @@ mod tests {
         let stream_state = Arc::new(StreamState::default());
         let (tx, _) = unbounded_channel();
         let router = Router {
+            scheduler: ServerStateScheduler::new(),
+            applied: watch::channel(AppliedServerState::default()).0,
+            clock_sync: Arc::new(Mutex::new(ClockSync::new(Arc::clone(&clock)))),
             decryptor,
             sinks,
             time_replies: time_reply_tx,
@@ -1702,18 +2143,22 @@ mod tests {
                 controls: watch::channel(AppliedControls {
                     volume: 100,
                     muted: false,
-                    static_delay_ms: 0,
+                    output_delay_ms: 0,
                 })
                 .1,
                 stream_state,
+                retained_state: Arc::new(Mutex::new(ClientState::default())),
+                player_formats: Arc::new(Vec::new()),
             },
         };
         let mut router = tokio::spawn(router.run(read));
 
         let mut audio = 42_i64.to_be_bytes().to_vec();
+        audio.extend_from_slice(&500_u32.to_be_bytes());
         audio.extend_from_slice(&[0, 0x10, 0, 0xf0]);
         let mut frames = encryptor
             .seal_json(&Message::StreamStart(StreamStart {
+                server_transmitted: 1_000,
                 player: Some(crate::protocol::messages::StreamPlayerConfig {
                     codec: "pcm".into(),
                     sample_rate: 48_000,
@@ -1778,10 +2223,12 @@ mod tests {
             controls: watch::channel(AppliedControls {
                 volume: 100,
                 muted: false,
-                static_delay_ms: 0,
+                output_delay_ms: 0,
             })
             .1,
             stream_state: Arc::new(StreamState::default()),
+            retained_state: Arc::new(Mutex::new(ClientState::default())),
+            player_formats: Arc::new(Vec::new()),
         };
         let task = tokio::spawn(time_sync(
             sender,

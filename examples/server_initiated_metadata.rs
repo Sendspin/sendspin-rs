@@ -79,17 +79,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop(conn.player);
         drop(conn.artwork);
         drop(conn.visualizer);
-        while let Some(msg) = conn.messages.recv().await {
-            match msg {
-                Message::GroupUpdate(g) if g.playback_state == Some(PlaybackState::Playing) => {
-                    // Feed the policy input back so a returning server wins
-                    // idle ties. A spec-compliant client would also
-                    // persist this to disk here.
-                    manager.set_last_played(Some(server_id.clone()));
-                    println!("[{peer}] playing — recorded as last played");
-                }
-                Message::ServerState(s) => println!("[{peer}] [METADATA] {:?}", s.metadata),
-                other => println!("[{peer}] [MSG] {other:?}"),
+        let mut applied = conn.server_state;
+        let metadata = applied.borrow_and_update().metadata.clone();
+        println!("[{peer}] [METADATA/APPLIED] {metadata:?}");
+        let mut state_open = true;
+        let mut messages_open = true;
+        while state_open || messages_open {
+            tokio::select! {
+                changed = applied.changed(), if state_open => match changed {
+                    Ok(()) => {
+                        let metadata = applied.borrow_and_update().metadata.clone();
+                        println!("[{peer}] [METADATA/APPLIED] {metadata:?}");
+                    }
+                    Err(_) => state_open = false,
+                },
+                message = conn.messages.recv(), if messages_open => match message {
+                    Some(Message::GroupUpdate(g)) if g.playback_state == Some(PlaybackState::Playing) => {
+                        // Feed the policy input back so a returning server wins
+                        // idle ties. A spec-compliant client would also
+                        // persist this to disk here.
+                        manager.set_last_played(Some(server_id.clone()));
+                        println!("[{peer}] playing — recorded as last played");
+                    }
+                    Some(Message::ServerState(_)) => {}
+                    Some(other) => println!("[{peer}] [MSG] {other:?}"),
+                    None => messages_open = false,
+                },
             }
         }
         println!("[{peer}] disconnected — waiting for next server...");

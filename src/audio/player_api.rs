@@ -37,8 +37,8 @@ pub trait PlayerOutput: Send + 'static {
     fn set_volume(&self, volume: u8) -> Result<(), OutputError>;
     /// Applies mute state.
     fn set_mute(&self, muted: bool) -> Result<(), OutputError>;
-    /// Applies clamped static delay.
-    fn set_static_delay(&self, delay_ms: u16) -> Result<(), OutputError>;
+    /// Applies clamped output delay.
+    fn set_output_delay(&self, delay_ms: u16) -> Result<(), OutputError>;
 }
 
 #[derive(Clone)]
@@ -56,8 +56,8 @@ impl<O: PlayerOutput> OutputAdapter for OutputAdapterHandle<O> {
     fn set_mute(&mut self, value: bool) -> Result<(), OutputError> {
         self.0.set_mute(value)
     }
-    fn set_static_delay(&mut self, value: u16) -> Result<(), OutputError> {
-        self.0.set_static_delay(value)
+    fn set_output_delay(&mut self, value: u16) -> Result<(), OutputError> {
+        self.0.set_output_delay(value)
     }
 }
 
@@ -74,8 +74,8 @@ impl OutputAdapter for Box<dyn OutputAdapter> {
     fn set_mute(&mut self, value: bool) -> Result<(), OutputError> {
         self.as_mut().set_mute(value)
     }
-    fn set_static_delay(&mut self, value: u16) -> Result<(), OutputError> {
-        self.as_mut().set_static_delay(value)
+    fn set_output_delay(&mut self, value: u16) -> Result<(), OutputError> {
+        self.as_mut().set_output_delay(value)
     }
 }
 
@@ -84,6 +84,10 @@ enum RawEvent {
     Audio {
         generation: StreamGeneration,
         chunk: AudioChunk,
+        /// The `stream/start` configuration in effect when this chunk was
+        /// received: buffered chunks must decode against their own epoch,
+        /// not a later one.
+        format: Option<Arc<StreamPlayerConfig>>,
     },
     Clear(StreamGeneration),
     End(StreamGeneration),
@@ -140,6 +144,7 @@ pub struct AudioWork {
     commit: Option<CommitFn>,
     generation: StreamGeneration,
     chunk: AudioChunk,
+    format: Option<Arc<StreamPlayerConfig>>,
     fence: Arc<SessionFence>,
 }
 
@@ -148,6 +153,7 @@ impl AudioWork {
         work: W,
         generation: StreamGeneration,
         chunk: AudioChunk,
+        format: Option<Arc<StreamPlayerConfig>>,
         fence: Arc<SessionFence>,
         commit: impl FnOnce(W, StreamGeneration, AudioBuffer) -> Result<(), CommitRejected>
             + Send
@@ -166,6 +172,7 @@ impl AudioWork {
             })),
             generation,
             chunk,
+            format,
             fence,
         }
     }
@@ -173,6 +180,18 @@ impl AudioWork {
     /// Returns the server-time timestamp in microseconds.
     pub fn timestamp(&self) -> i64 {
         self.chunk.timestamp
+    }
+
+    /// The `stream/start` configuration in effect when this chunk was
+    /// received.
+    ///
+    /// A new `stream/start` does not invalidate already-received work:
+    /// decode each chunk with the format stamped here rather than the
+    /// latest event's, and do not let a stateful decoder carry across a
+    /// change of epoch. `None` when the chunk arrived before any
+    /// `stream/start`.
+    pub fn format(&self) -> Option<&StreamPlayerConfig> {
+        self.format.as_deref()
     }
     /// Returns the encoded payload.
     pub fn data(&self) -> &[u8] {
@@ -240,11 +259,18 @@ pub(crate) struct PlayerProducer {
     tx: mpsc::UnboundedSender<RawEvent>,
     fence: Arc<SessionFence>,
     generation: Arc<Mutex<StreamGeneration>>,
+    /// The format epoch announced by the latest `stream/start`; stamped on
+    /// every chunk at receipt so held work keeps its own configuration.
+    current_format: Mutex<Option<Arc<StreamPlayerConfig>>>,
 }
 impl PlayerProducer {
     pub(crate) fn start(&self, config: StreamPlayerConfig) -> Result<(), ProducerError> {
+        let config = Arc::new(config);
+        // Install the epoch before the event so a chunk dispatched
+        // immediately afterward stamps the new configuration, never the old.
+        *self.current_format.lock() = Some(Arc::clone(&config));
         self.tx
-            .send(RawEvent::Start(config))
+            .send(RawEvent::Start((*config).clone()))
             .map_err(|_| ProducerError::ReceiverClosed)
     }
     #[cfg(test)]
@@ -254,7 +280,7 @@ impl PlayerProducer {
             urgent.commands = ControlUpdate {
                 volume: Some(controls.volume),
                 muted: Some(controls.muted),
-                static_delay_ms: Some(controls.static_delay_ms),
+                output_delay_ms: Some(controls.output_delay_ms),
             };
         });
     }
@@ -263,8 +289,13 @@ impl PlayerProducer {
         if self.fence.admission.is_closed() {
             return Err(ProducerError::ReceiverClosed);
         }
+        let format = self.current_format.lock().clone();
         self.tx
-            .send(RawEvent::Audio { generation, chunk })
+            .send(RawEvent::Audio {
+                generation,
+                chunk,
+                format,
+            })
             .map_err(|_| ProducerError::ReceiverClosed)
     }
     pub(crate) fn set_volume(&self, value: u8) {
@@ -279,10 +310,10 @@ impl PlayerProducer {
             urgent.commands.muted = Some(value);
         });
     }
-    pub(crate) fn set_static_delay(&self, value: u16) {
+    pub(crate) fn set_output_delay(&self, value: u16) {
         self.fence.urgent.send_modify(|urgent| {
             urgent.version = urgent.version.wrapping_add(1);
-            urgent.commands.static_delay_ms = Some(value);
+            urgent.commands.output_delay_ms = Some(value);
         });
     }
     pub(crate) fn clear(&self) -> Result<(), ProducerError> {
@@ -367,6 +398,7 @@ impl PlayerReceiver {
             tx,
             fence: Arc::clone(&fence),
             generation: Arc::clone(&generation),
+            current_format: Mutex::new(None),
         };
         let receiver = Self { rx, fence };
         (receiver, producer)
@@ -669,7 +701,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
     ///
     /// ```rust,no_run
     /// use sendspin::audio::{PlaybackControl, PlayerSession};
-    /// use sendspin::{protocol::messages::PlayerState, WsSender};
+    /// use sendspin::{protocol::messages::PlayerStateUpdate, WsSender};
     ///
     /// async fn handoff(
     ///     session: &mut PlayerSession<PlaybackControl>,
@@ -693,13 +725,13 @@ impl<O: PlayerOutput> PlayerSession<O> {
     /// }
     ///
     /// fn with_session_controls(
-    ///     initial_state: PlayerState,
+    ///     initial_state: PlayerStateUpdate,
     ///     controls: sendspin::audio::AppliedControls,
-    /// ) -> PlayerState {
-    ///     PlayerState {
+    /// ) -> PlayerStateUpdate {
+    ///     PlayerStateUpdate {
     ///         volume: Some(controls.volume),
     ///         muted: Some(controls.muted),
-    ///         static_delay_ms: Some(controls.static_delay_ms),
+    ///         output_delay_ms: Some(controls.output_delay_ms),
     ///         ..initial_state
     ///     }
     /// }
@@ -707,8 +739,8 @@ impl<O: PlayerOutput> PlayerSession<O> {
     /// struct OutputWorker;
     /// impl OutputWorker {
     ///     async fn drop_device_and_ack(&mut self) {}
-    ///     async fn read_player_state(&mut self) -> Result<PlayerState, Box<dyn std::error::Error>> {
-    ///         Ok(PlayerState::default())
+    ///     async fn read_player_state(&mut self) -> Result<PlayerStateUpdate, Box<dyn std::error::Error>> {
+    ///         Ok(PlayerStateUpdate::default())
     ///     }
     ///     async fn create_output(&mut self) -> Result<PlaybackControl, Box<dyn std::error::Error>> {
     ///         todo!()
@@ -759,7 +791,11 @@ impl<O: PlayerOutput> PlayerSession<O> {
                 event = receiver.rx.recv() => event?,
             };
             match event {
-                RawEvent::Audio { generation, chunk } => {
+                RawEvent::Audio {
+                    generation,
+                    chunk,
+                    format,
+                } => {
                     let coordinator = &self.coordinator;
                     if coordinator.admission().is_closed()
                         || generation < coordinator.current_generation()
@@ -771,6 +807,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
                         work,
                         generation,
                         chunk,
+                        format,
                         Arc::clone(&receiver.fence),
                         |work, generation, buffer| work.commit_at(generation, buffer),
                     )));
@@ -808,7 +845,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
                     ControlUpdate {
                         volume: update.volume.or(pending.volume),
                         muted: update.muted.or(pending.muted),
-                        static_delay_ms: update.static_delay_ms.or(pending.static_delay_ms),
+                        output_delay_ms: update.output_delay_ms.or(pending.output_delay_ms),
                     },
                     urgent.version,
                 ));
@@ -822,7 +859,7 @@ impl<O: PlayerOutput> PlayerSession<O> {
         self.update_controls(ControlUpdate {
             volume: Some(controls.volume),
             muted: Some(controls.muted),
-            static_delay_ms: Some(controls.static_delay_ms),
+            output_delay_ms: Some(controls.output_delay_ms),
         })
     }
     /// Closes the session and joins its control driver.
@@ -867,7 +904,7 @@ mod tests {
         mismatch_commit: bool,
         setter_gate: Option<SetterGate>,
         setter_gate_enabled: Arc<AtomicBool>,
-        record_static_delay: bool,
+        record_output_delay: bool,
         controls: Arc<parking_lot::Mutex<AppliedControls>>,
         calls: Arc<parking_lot::Mutex<Vec<String>>>,
     }
@@ -937,10 +974,10 @@ mod tests {
             self.controls.lock().muted = muted;
             Ok(())
         }
-        fn set_static_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
-            self.controls.lock().static_delay_ms = delay_ms;
-            if self.record_static_delay {
-                self.calls.lock().push(format!("static_delay:{delay_ms}"));
+        fn set_output_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
+            self.controls.lock().output_delay_ms = delay_ms;
+            if self.record_output_delay {
+                self.calls.lock().push(format!("output_delay:{delay_ms}"));
             }
             Ok(())
         }
@@ -962,8 +999,8 @@ mod tests {
         fn set_mute(&self, muted: bool) -> Result<(), OutputError> {
             self.0.set_mute(muted)
         }
-        fn set_static_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
-            self.0.set_static_delay(delay_ms)
+        fn set_output_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
+            self.0.set_output_delay(delay_ms)
         }
     }
 
@@ -981,11 +1018,11 @@ mod tests {
             mismatch_commit: false,
             setter_gate: None,
             setter_gate_enabled: Arc::new(AtomicBool::new(true)),
-            record_static_delay: false,
+            record_output_delay: false,
             controls: Arc::new(parking_lot::Mutex::new(AppliedControls {
                 volume: 0,
                 muted: false,
-                static_delay_ms: 0,
+                output_delay_ms: 0,
             })),
             calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
@@ -1003,6 +1040,7 @@ mod tests {
     fn chunk() -> AudioChunk {
         AudioChunk {
             timestamp: 123,
+            send_ahead: 500,
             data: Arc::from([0x01, 0x02, 0x03].as_slice()),
         }
     }
@@ -1025,7 +1063,7 @@ mod tests {
         AppliedControls {
             volume: 80,
             muted: false,
-            static_delay_ms: 0,
+            output_delay_ms: 0,
         }
     }
 
@@ -1088,11 +1126,11 @@ mod tests {
             })
             .unwrap();
         producer.set_mute(true);
-        producer.set_static_delay(60);
+        producer.set_output_delay(60);
         tokio::task::yield_now().await;
         let state = session.controls().borrow().clone();
         assert_eq!(
-            (state.volume, state.muted, state.static_delay_ms),
+            (state.volume, state.muted, state.output_delay_ms),
             (25, true, 60)
         );
         assert!(calls.lock().iter().all(|call| call != "volume:60"));
@@ -1124,7 +1162,7 @@ mod tests {
         let session = receiver.attach_with_driver_gate(output, Arc::clone(&driver_gate));
         let mut controls_rx = session.controls();
         producer.set_mute(true);
-        producer.set_static_delay(37);
+        producer.set_output_delay(37);
         session
             .update_controls(ControlUpdate {
                 volume: Some(25),
@@ -1142,7 +1180,7 @@ mod tests {
             AppliedControls {
                 volume: 25,
                 muted: true,
-                static_delay_ms: 37,
+                output_delay_ms: 37,
             }
         );
         assert_eq!(*output_state.lock(), *controls_rx.borrow());
@@ -1160,7 +1198,7 @@ mod tests {
             parking_lot::Mutex::new(first_release_rx),
         )));
         let setter_gate_enabled = Arc::clone(&output.setter_gate_enabled);
-        output.record_static_delay = true;
+        output.record_output_delay = true;
         let calls = Arc::clone(&output.calls);
         let actual = Arc::clone(&output.controls);
         output.setter_gate_enabled.store(false, Ordering::Release);
@@ -1188,7 +1226,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             second_started_tx.send(()).unwrap();
             let result = second_session.update_controls(ControlUpdate {
-                static_delay_ms: Some(37),
+                output_delay_ms: Some(37),
                 ..ControlUpdate::default()
             });
             second_result_tx.send(result).unwrap();
@@ -1214,7 +1252,7 @@ mod tests {
         driver_gate.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut controls_rx = session.controls();
-            while controls_rx.borrow().volume != 25 || controls_rx.borrow().static_delay_ms != 37 {
+            while controls_rx.borrow().volume != 25 || controls_rx.borrow().output_delay_ms != 37 {
                 controls_rx.changed().await.unwrap();
             }
         })
@@ -1225,10 +1263,10 @@ mod tests {
             AppliedControls {
                 volume: 25,
                 muted: false,
-                static_delay_ms: 37,
+                output_delay_ms: 37,
             }
         );
-        assert_eq!(calls.lock().as_slice(), ["volume:25", "static_delay:37"]);
+        assert_eq!(calls.lock().as_slice(), ["volume:25", "output_delay:37"]);
         drop(producer);
     }
 
@@ -1395,7 +1433,7 @@ mod tests {
             AppliedControls {
                 volume: 0,
                 muted: true,
-                static_delay_ms: 0,
+                output_delay_ms: 0,
             }
         );
         assert_eq!(*actual.lock(), *session.controls().borrow());
@@ -1605,7 +1643,7 @@ mod tests {
         producer.set_controls(AppliedControls {
             volume: 31,
             muted: true,
-            static_delay_ms: 47,
+            output_delay_ms: 47,
         });
         controls_rx.changed().await.unwrap();
         assert_eq!(
@@ -1613,7 +1651,7 @@ mod tests {
             AppliedControls {
                 volume: 31,
                 muted: true,
-                static_delay_ms: 47,
+                output_delay_ms: 47,
             }
         );
     }
@@ -1639,7 +1677,7 @@ mod tests {
         let (receiver, _) = PlayerReceiver::channel(AppliedControls {
             volume: 255,
             muted: true,
-            static_delay_ms: 9_999,
+            output_delay_ms: 9_999,
         });
         let output = output();
         let state = Arc::clone(&output.controls);
@@ -1649,7 +1687,7 @@ mod tests {
             AppliedControls {
                 volume: 100,
                 muted: true,
-                static_delay_ms: 5_000,
+                output_delay_ms: 5_000,
             }
         );
         assert_eq!(
@@ -1657,7 +1695,7 @@ mod tests {
             AppliedControls {
                 volume: 100,
                 muted: true,
-                static_delay_ms: 5_000
+                output_delay_ms: 5_000
             }
         );
     }
@@ -1706,14 +1744,14 @@ mod tests {
         let (receiver, producer) = PlayerReceiver::channel(AppliedControls {
             volume: 11,
             muted: true,
-            static_delay_ms: 222,
+            output_delay_ms: 222,
         });
         producer.set_volume(33);
         let session = receiver.attach(output());
         let controls = session.controls();
         assert_eq!(controls.borrow().volume, 33);
         assert!(controls.borrow().muted);
-        assert_eq!(controls.borrow().static_delay_ms, 222);
+        assert_eq!(controls.borrow().output_delay_ms, 222);
     }
 
     #[tokio::test]
@@ -1721,14 +1759,14 @@ mod tests {
         let (receiver, producer) = PlayerReceiver::channel(AppliedControls {
             volume: 255,
             muted: false,
-            static_delay_ms: 9999,
+            output_delay_ms: 9999,
         });
         let session = receiver.attach_empty::<FakeOutput>();
         let mut controls_rx = session.controls();
         producer.set_controls(AppliedControls {
             volume: 33,
             muted: true,
-            static_delay_ms: 42,
+            output_delay_ms: 42,
         });
         controls_rx.changed().await.unwrap();
         let permit = session.begin_output_install().unwrap();
@@ -1742,11 +1780,11 @@ mod tests {
             AppliedControls {
                 volume: 33,
                 muted: true,
-                static_delay_ms: 42
+                output_delay_ms: 42
             }
         );
         assert_eq!(session.controls().borrow().volume, 33);
-        assert_eq!(session.controls().borrow().static_delay_ms, 42);
+        assert_eq!(session.controls().borrow().output_delay_ms, 42);
     }
 
     #[tokio::test]
@@ -2313,7 +2351,7 @@ mod tests {
         let (receiver, producer) = PlayerReceiver::channel(AppliedControls {
             volume: 50,
             muted: false,
-            static_delay_ms: 0,
+            output_delay_ms: 0,
         });
         let failing = output();
         failing
@@ -2477,5 +2515,61 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(install.join().unwrap(), Err(InstallRejected::Closed));
         assert_eq!(*session.status().borrow(), PlayerStatus::Closed);
+    }
+
+    #[tokio::test]
+    async fn audio_work_keeps_receipt_time_format_across_format_change() {
+        // A new stream/start is not a boundary: buffered chunks keep the
+        // format that was in effect when they were received, so held work
+        // still decodes and commits with its own epoch's configuration.
+        let (receiver, producer) = PlayerReceiver::channel(controls());
+        let output = output();
+        let commits = Arc::clone(&output.commits);
+        let clears = Arc::clone(&output.clears);
+        let mut session = receiver.attach(output);
+        let pcm = StreamPlayerConfig {
+            codec: "pcm".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            bit_depth: 16,
+            codec_header: None,
+        };
+        let flac = StreamPlayerConfig {
+            codec: "flac".into(),
+            sample_rate: 44_100,
+            channels: 2,
+            bit_depth: 16,
+            codec_header: Some("aGVhZGVy".into()),
+        };
+
+        producer.start(pcm.clone()).unwrap();
+        assert!(matches!(session.recv().await, Some(PlayerEvent::Start(_))));
+        producer.audio(chunk()).unwrap();
+        let work_a = match session.recv().await {
+            Some(PlayerEvent::Audio(work)) => work,
+            other => panic!("expected audio work, got {other:?}"),
+        };
+        assert_eq!(work_a.format(), Some(&pcm));
+
+        // Format changes mid-stream; the held work from the first epoch is
+        // neither invalidated nor re-stamped.
+        producer.start(flac.clone()).unwrap();
+        producer.audio(chunk()).unwrap();
+        assert!(matches!(session.recv().await, Some(PlayerEvent::Start(_))));
+        let work_b = match session.recv().await {
+            Some(PlayerEvent::Audio(work)) => work,
+            other => panic!("expected audio work, got {other:?}"),
+        };
+
+        assert_eq!(work_a.format(), Some(&pcm), "held work keeps its epoch");
+        assert_eq!(work_b.format(), Some(&flac));
+        work_a.commit(buffer()).expect("epoch-A work still commits");
+        work_b.commit(buffer()).expect("epoch-B work commits");
+        assert_eq!(commits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            0,
+            "a format-change start must not clear the output"
+        );
     }
 }

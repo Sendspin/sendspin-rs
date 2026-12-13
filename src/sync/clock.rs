@@ -158,6 +158,7 @@ pub enum SyncQuality {
 
 /// Clock synchronization state
 pub struct ClockSync {
+    estimate_updates: tokio::sync::watch::Sender<()>,
     /// Last known RTT in microseconds
     rtt_micros: Option<i64>,
     /// When we computed this (for staleness detection)
@@ -182,11 +183,16 @@ impl ClockSync {
     /// Create a new clock synchronization instance with the given clock.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
+            estimate_updates: tokio::sync::watch::channel(()).0,
             rtt_micros: None,
             last_update: None,
             filter: TimeFilter::new(),
             clock,
         }
+    }
+
+    pub(crate) fn subscribe_estimates(&self) -> tokio::sync::watch::Receiver<()> {
+        self.estimate_updates.subscribe()
     }
 
     /// Get a clone of the underlying clock.
@@ -218,6 +224,7 @@ impl ClockSync {
             );
             return false;
         }
+        self.estimate_updates.send_replace(());
         self.rtt_micros = Some(rtt);
         self.last_update = Some(Instant::now());
         log::trace!(
@@ -240,6 +247,12 @@ impl ClockSync {
     /// Get current RTT in microseconds
     pub fn rtt_micros(&self) -> Option<i64> {
         self.rtt_micros
+    }
+
+    #[doc = "Convert server time for state scheduling using the current estimate, even before synchronization."]
+    #[doc = "Before any accepted sample the initial zero-offset estimate is used. Not an audio-readiness gate."]
+    pub fn server_to_client_best_estimate_micros(&self, server_micros: i64) -> i64 {
+        self.filter.compute_client_time(server_micros)
     }
 
     /// Convert server loop microseconds to client clock microseconds
@@ -357,6 +370,22 @@ mod tests {
             f.p_od,
             f.use_drift,
         )
+    }
+
+    #[test]
+    fn state_conversion_uses_bootstrap_and_refined_estimates_without_audio_gate() {
+        let mut sync = ClockSync::default();
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 5_000);
+        assert_eq!(sync.server_to_client_micros(5_000), None);
+        assert!(sync.update(100, 1_110, 1_110, 120));
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 4_000);
+        assert!(!sync.is_synchronized());
+        assert_eq!(sync.server_to_client_micros(5_000), None);
+        assert!(sync.update(200, 2_210, 2_210, 220));
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 3_000);
+        assert_eq!(sync.server_to_client_micros(5_000), Some(3_000));
+        assert!(!sync.update(200, 9_210, 9_210, 220));
+        assert_eq!(sync.server_to_client_best_estimate_micros(5_000), 3_000);
     }
 
     #[test]

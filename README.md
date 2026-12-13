@@ -1,8 +1,11 @@
 # sendspin-rs
 =======
 
-> [!WARNING]  
-> THIS IS A WIP. Please help!
+> [!WARNING]
+> THIS IS A WORK IN PROGRESS.
+>
+> Want to help? The main priority is reaching RC1 compatibility
+> See [Sendspin/backlog#76](https://github.com/Sendspin/backlog/issues/76) for the current state of the work and where help is needed.
 
 Hyper-efficient Rust implementation of the [Sendspin Protocol](https://github.com/Sendspin/spec) for synchronized multi-room audio streaming.
 
@@ -79,6 +82,80 @@ let builder = ProtocolClientBuilder::builder()
 With unpaired access on, any device on your network can act as a server for this client, so only turn it on in a network you trust. The examples turn it on.
 
 The persistence store keeps the client's identity key. Keep it across restarts, since the client gets a new `client_id` whenever the key is lost.
+
+## Player state and persistence
+
+The client reports complete `client/state` snapshots to the server: every
+message carries `available`, and every role object it includes is a full
+snapshot. Availability is set once at build time via `initial_sync_state`
+or toggled at runtime with `enter_external_source()` /`exit_external_source()`;
+while unavailable the client discards audio but still processes stream
+lifecycle messages.
+
+The server only honors player commands the latest reported
+`supported_commands` advertises: a command outside that list is ignored, and
+capability changes take effect with the next `client/state` actually
+written.
+
+Player output timing and the format preference are application-owned:
+
+- **Persist `output_delay_ms`** across reboots and server reconnects -
+  required by the spec (and worth keeping per audio output, since it
+  compensates for speakers or amplifiers beyond the device's port).
+- **Persist `volume`/`muted`** - recommended, for the same reason.
+- These belong in your own application state (see `controls.json` in
+  `examples/player`), **not** the library's persistence store, which only
+  keeps the identity key above.
+- `set_player_format`/`clear_player_format` express a codec preference in
+  `client/state`; `set_player_state` reports other player fields.
+
+## Applied server state
+
+Use `ProtocolClient::server_state()`, `Connection.server_state`, or
+`ManagedConnection.server_state` to display the library's applied metadata,
+color, and controller snapshots. Enable the roles you need on the builder;
+only roles activated by the server have state.
+
+Metadata and color take effect at their own server-clock timestamps, using
+the current clock estimate without waiting for audio synchronization. A future
+snapshot replaces that role's pending update; a past or present snapshot
+applies immediately and cancels the pending update. Controller snapshots apply
+immediately. An omitted role preserves its current and pending state, while
+omitted optional fields inside an applied role snapshot clear those fields.
+
+The watch holds the latest applied snapshots, not a lossless event stream.
+Read the initial value too, and clone a borrowed snapshot before awaiting or
+performing work that could block the receiver. Treat `None` as cleared state:
+role removal clears that role, and connection termination resets all roles to
+empty before closing the watch. A reconnect or managed-connection replacement
+has a fresh watch.
+
+```rust,no_run
+async fn display_metadata(connection: sendspin::protocol::Connection) {
+    let mut applied = connection.server_state;
+    let _guard = connection.guard;
+    drop(connection.messages);
+    drop(connection.player);
+    drop(connection.artwork);
+    drop(connection.visualizer);
+
+    loop {
+        let snapshot = applied.borrow_and_update().clone();
+        println!("{:?}", snapshot.metadata);
+        if applied.changed().await.is_err() {
+            break;
+        }
+    }
+}
+```
+
+Raw `Message::ServerState` messages on `Connection.messages` remain available
+for diagnostics and may describe a future update; receipt is not application.
+Drop the raw receiver if it is unused, or keep draining it for other protocol
+messages your application needs. The examples `server_initiated_metadata`,
+`controller_only`, and `minimal_test` display applied watches and consume
+non-state messages separately; the managed metadata example still feeds group
+playback changes into the manager's last-played policy.
 
 ## Architecture
 

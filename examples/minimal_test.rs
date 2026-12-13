@@ -2,6 +2,7 @@
 // ABOUTME: Role streams are intentionally dropped and not inspected
 
 use clap::Parser;
+use sendspin::protocol::messages::Message;
 use sendspin::{MemoryStore, ProtocolClientBuilder};
 
 /// Minimal Sendspin test client
@@ -33,6 +34,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Split client
     let conn = client.split();
     let mut message_rx = conn.messages;
+    let mut applied = conn.server_state;
+    let metadata = applied.borrow_and_update().metadata.clone();
+    println!("[METADATA/APPLIED] {metadata:?}");
+    let mut state_open = true;
+    let mut messages_open = true;
     drop(conn.player);
     drop(conn.artwork);
     drop(conn.visualizer);
@@ -41,17 +47,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nListening for general protocol messages from server...\n");
 
     // Role stream events and audio are consumed by their own receivers, which this client drops.
-    loop {
+    while state_open || messages_open {
         tokio::select! {
-            Some(msg) = message_rx.recv() => {
-                println!("[TEXT MESSAGE] {:?}", msg);
-            }
-            else => {
-                println!("Connection closed");
-                break;
-            }
+            changed = applied.changed(), if state_open => match changed {
+                Ok(()) => {
+                    let metadata = applied.borrow_and_update().metadata.clone();
+                    println!("[METADATA/APPLIED] {metadata:?}");
+                }
+                Err(_) => state_open = false,
+            },
+            message = message_rx.recv(), if messages_open => match message {
+                Some(Message::ServerState(_)) => {}
+                Some(other) => println!("[TEXT MESSAGE] {other:?}"),
+                None => messages_open = false,
+            },
         }
     }
+    println!("Connection closed");
 
     Ok(())
 }
